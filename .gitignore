@@ -1,0 +1,28 @@
+# Byte-compiled / Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Experiment outputs, logs, and checkpoints
+results/
+*.log
+*.ckpt
+*.pt
+*.pth
+*.npz
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment & local credentials
+.env
+.env.*
+kaggle.json
+.venv/
+venv/
