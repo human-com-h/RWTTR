@@ -15,7 +15,8 @@ class ForecastModel(nn.Module):
     def __init__(self, mode, lookback=96, horizon=96, patch=16, width=128, heads=4,
                  layers=2, dropout=0.1, missing_floor=0.0, anchored=None,
                  gate_mode="confirmed", key_init="smooth_pos",
-                 fast_solve=False, cudagraph_scan=False, eta0=0.5):
+                 fast_solve=False, cudagraph_scan=False, eta0=0.5,
+                 ema=0.25, use_phase_init=True, prior_mode="ema", init_mode="zero"):
         super().__init__()
         if (mode not in VARIANTS and mode not in EXTRA_VARIANTS) or lookback % patch:
             raise ValueError("Unknown mode or lookback not divisible by patch length.")
@@ -23,9 +24,10 @@ class ForecastModel(nn.Module):
         self.tokenizer = (
             nn.Linear(patch, width) if mode == "linear"
             else RidgeTokenizer(
-                patch, width, heads, mode, missing_floor=missing_floor,
+                patch, width, heads, mode, ema=ema, missing_floor=missing_floor,
                 anchored=anchored, gate_mode=gate_mode, key_init=key_init,
                 fast_solve=fast_solve, cudagraph_scan=cudagraph_scan, eta0=eta0,
+                use_phase_init=use_phase_init, prior_mode=prior_mode, init_mode=init_mode,
             )
         )
         self.position = nn.Parameter(torch.empty(lookback // patch, width))

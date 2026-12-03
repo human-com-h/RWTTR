@@ -1,14 +1,17 @@
-# Prior-Anchored Reliability-Weighted Inverse Tokenization for Fault-Tolerant Multivariate Time Series Forecasting Systems
+# Prior-Anchored Reliability-Weighted Test-Time Regression for Multivariate Time Series Forecasting under Burst Missingness and Recovery Spikes
 
-Anonymous supplementary repository for double-blind peer review.
+Official PyTorch implementation and full reproducibility suite accompanying our *Neural Networks* (*Learning Systems*) submission:
 
-This repository provides the reference PyTorch implementation and full experiment reproduction suite for **Prior-Anchored Reliability-Weighted Test-Time Regression (RW-TTR)**, a causal inverse tokenization kernel for Transformer-based multivariate time-series forecasters (`PatchTST` and `iTransformer`) under contiguous sensor blackouts and transient recovery spikes.
+- **Authors**: Zida Hao (School of Software, Xinjiang University; ORCID: `0009-0006-7718-2000`) and Yubo Li (School of Software, Xinjiang University)
+- **Repository**: <https://github.com/human-com-h/RWTTR>
+
+This codebase implements **Prior-Anchored Reliability-Weighted Test-Time Regression (RW-TTR)**—a causal dual-reference reliability gate coupled with an exact FP32 Woodbury dual MAP ridge inverse tokenizer and fixed-precision (`cD`) steady-state EMA anchor—alongside all baselines (`PatchTST`, `iTransformer`, `DLinear`, `CREST-RALW`, `CRIB`, `Timeflies`, `MeaTS`, `SEER`), prior/initialization/solver counterfactuals, and mechanistic/statistical audit suites evaluated across **764 end-to-end training runs**.
 
 ---
 
 ## 1. Quick Start (3-Step Verification)
 
-Run all commands from the repository root.
+Run all commands from the repository root (`RWTTR/`).
 
 ### Step 1: Install Dependencies
 
@@ -18,9 +21,9 @@ Requires Python 3.10+ and PyTorch 2.2.2+:
 pip install -r requirements.txt
 ```
 
-### Step 2: Run the 32-Test Offline Verification Suite
+### Step 2: Run the 44-Test Offline Verification Suite
 
-All 32 unit tests run completely offline using the bundled fixtures (`data/ETTh1.csv` and `data/beijing_air_quality.zip`):
+All 44 unit tests run completely offline using synthetic tensors and the bundled fixtures (`data/ETTh1.csv` and `data/beijing_air_quality.zip`):
 
 ```bash
 python -m unittest discover -s tests -v
@@ -48,57 +51,73 @@ RWTTR/
 ├── LICENSE
 ├── requirements.txt
 ├── data/
-│   ├── ETTh1.csv                     # Bundled ETT hourly fixture (7 channels)
-│   └── beijing_air_quality.zip       # Bundled UCI #501 air-quality fixture (72 channels)
+│   ├── ETTh1.csv                         # Bundled ETT hourly fixture (7 channels)
+│   └── beijing_air_quality.zip           # Bundled UCI #501 air-quality fixture (72 channels)
 ├── docs/
-│   └── REPRODUCIBILITY.md            # Detailed splits, fixed seeds, hardware & coverage protocol
+│   └── REPRODUCIBILITY.md                # Full splits, fixed seeds, 764-run ledger & audits
 ├── rwttr/
-│   ├── operators.py                  # Core RW-TTR operators (dual-reference scan, EMA prior, FP32 dual solve)
-│   ├── models.py                     # PatchTST / iTransformer wrappers & end-to-end solver controls
-│   ├── baselines.py                  # DLinear, CREST-RALW, CRIB, TimeFlies, Linear & Hard-Mask baselines
-│   ├── ablations.py                  # Controlled mechanism counterfactuals & key-initialization variants
-│   ├── faults.py                     # Deterministic burst-blackout & recovery-spike fault generators
-│   ├── datasets.py                   # Leakage-free chronological dataset loaders & window builders
-│   ├── engine.py                     # Shared configuration, evaluation loop, and deterministic seeding
-│   ├── solver_accel.py               # Batched FP32 solve & inference-mode CUDA Graph scan kernels
-│   ├── runner.py                     # Core training, evaluation & latency benchmark runner
-│   └── training.py                   # Fixed-budget cosine training with best validation-MSE checkpointing
+│   ├── __init__.py
+│   ├── operators.py                      # Causal dual-ref scan, First-Valid init, EMA & Kalman priors, FP32 dual solve, CUDA Graph
+│   ├── models.py                         # PatchTST & iTransformer RW-TTR wrappers and solver variants
+│   ├── baselines.py                      # DLinear, CREST-RALW, CRIB, Timeflies, MeaTS (Masked RevIN), SEER (MoE + replacement)
+│   ├── ablations.py                      # Controlled gate, key-initialization, and Batched Cholesky counterfactuals
+│   ├── faults.py                         # Deterministic Markov burst-blackout & recovery-spike fault generators
+│   ├── datasets.py                       # Leakage-free chronological loaders, native Air-Quality & extreme burst views
+│   ├── engine.py                         # Shared configuration, deterministic seeding, and evaluation harness
+│   ├── solver_accel.py                   # Batched FP32 solve & Equal-Mass collinear spectral controls
+│   ├── runner.py                         # Unified model builder, SensorFault-Bench & latency evaluation runner
+│   └── training.py                       # Fixed-budget cosine training with best validation-MSE checkpointing
 ├── scripts/
-│   ├── train_forecast.py             # Main (H=96), multi-horizon (H in {192,336,720}), and ablation CLI
-│   ├── eval_sensorfault.py           # External SensorFault-Bench cross-protocol evaluation CLI
-│   ├── run_diagnostics.py            # Zero-training mechanism diagnostics (--diag 1 2 3 4)
-│   ├── eval_e2e_solver.py            # End-to-end solver co-adaptation evaluator (Block-16 vs. Dispersed-1)
-│   ├── benchmark_latency.py          # Synchronized GPU inference latency profiler (B=1 & batched)
+│   ├── train_forecast.py                 # Main uniform 5-seed H=96 & multi-horizon (H in {192,336,720}) trainer
+│   ├── eval_sensorfault.py               # External SensorFault-Bench cross-protocol transfer CLI
+│   ├── run_diagnostics.py                # Base zero-training mechanism diagnostics (--diag 1 2 3 4)
+│   ├── eval_e2e_solver.py                # End-to-end solver co-adaptation evaluator (Block-16 vs. Dispersed-1)
+│   ├── benchmark_latency.py              # Synchronized per-batch GPU inference latency profiler
+│   ├── benchmark_unified_latency.py      # Single-session RTX 4060 CUDA Graph latency & Prop 1 proximal Spearman audit
+│   ├── run_nn_phase1_diagnostics.py      # Dark-patch contraction, Prop 1 Weyl/per-patch audit, 6-regime gate probe, SF MBB CIs
+│   ├── train_nn_phase2.py                # Phase 2 99-run matrix: Anchor 2x2 factorial, matched long-horizon & TTR-orig (q=1)
+│   ├── run_nn_round3_diagnostics.py      # Air-Quality heavy tails, 5-axis 114-cell OOD grid, Warm/First-Valid init, Cholesky & L scaling
+│   ├── train_nn_round3_controls.py       # Kalman-Static/Dyn, Learnable-beta, First-Valid, L=192 & 5-seed MeaTS controls
+│   ├── run_nn_round5_audit.py            # Complete G_full = G_obs + G_miss Rayleigh decomposition & block-H MBB / permutation tests
+│   ├── run_nn_round6_audit.py            # Remark 1 principal-angle Rayleigh bound, canonical G_bar dominance & MBB B={96,192,288}
+│   ├── run_seer_baseline.py              # 5-seed SEER (ICML 2026) benchmark & RTX 4060 latency comparison
 │   └── reporting/
-│       ├── validate_runs.py          # Run integrity & schedule adherence validator
-│       ├── paired_stats.py           # Cross-seed paired t-tests, Holm-Bonferroni, Cohen's d_z & MBB 95% CIs
-│       ├── sensorfault_report.py     # SensorFault-Bench degradation & ratio summary builder
-│       ├── ablation_summary.py       # Controlled mechanism ablation aggregator
-│       ├── build_tables.py           # Regenerates all CSV/LaTeX tables, 195 macros & coverage ledger
-│       └── build_figures.py          # Regenerates all five manuscript vector PDF figures
+│       ├── validate_runs.py              # Run integrity & fixed cosine schedule validator
+│       ├── paired_stats.py               # Paired t-tests, Holm-Bonferroni, Cohen's d_z & MBB 95% CIs
+│       ├── sensorfault_report.py         # SensorFault-Bench degradation & ratio summary builder
+│       ├── ablation_summary.py           # Stage 4.5 Task 1 controlled ablation aggregator
+│       ├── phase2_analysis.py            # Phase 2 Anchor 2x2 decomposition, Table 5 FFT & TTR-orig summary
+│       ├── round3_analysis.py            # Kalman 5-way prior, L=192 scaling & 5-seed MeaTS summary
+│       ├── build_base_tables.py          # Base CSV tables, coverage ledger & initial macros
+│       ├── build_tables.py               # Complete Neural Networks CSV/LaTeX tables (Tables 1-14, S1-S38) & macros
+│       └── build_figures.py              # Publication vector PDF figures (Figure_1.pdf .. Figure_6.pdf)
 └── tests/
-    ├── test_operators.py             # Operator causality, dual/primal equivalence, FP16 safety
-    ├── test_ablations.py             # Dual-reference vs. single-reference gate & key-init checks
-    ├── test_baselines.py             # Multi-backbone & external baseline differentiability checks
-    ├── test_pipeline.py              # Dataset splits, chunking parity & budget validation checks
-    └── test_e2e_solver.py            # End-to-end scalar/diagonal solver parity & gradient checks
+    ├── test_operators.py                 # Operator causality, dual/primal ridge equivalence & FP16 safety
+    ├── test_ablations.py                 # Dual-ref vs. single-ref gate & key-init counterfactual checks
+    ├── test_baselines.py                 # Multi-backbone, CREST-RALW, CRIB, Timeflies differentiability checks
+    ├── test_pipeline.py                  # Chronological splits, chunking parity & budget validator checks
+    ├── test_e2e_solver.py                # Learnable-scalar / diagonal-dual parity & gradient checks
+    ├── test_nn_extensions.py             # Kalman-Static/Dyn, Learnable-beta, TTR-orig, First-Valid/Warm-Start, Cholesky, MeaTS, L=192/336
+    └── test_round6_audits.py             # SEER, G_full Rayleigh/trace/PSD identities, Remark 1 bounds & MBB B={96,192,288}
 ```
 
 ---
 
-## 3. Reproducing Paper Results
+## 3. Reproducing Paper Results & Audits
 
-| Manuscript Target | Scope / Content | Script & Key Command |
+All random seeds are fixed non-date integers: training `{17, 43, 89, 101, 137}` (uniform 5-seed `H=96`, MeaTS, and SEER; `{17, 43, 89}` on 3-seed subsets), validation/test disturbance seed `131`, and dependence-aware MBB / Circular Block Permutation seed `197`.
+
+| Manuscript Target | Scope / Content | Key Entry Point |
 | :--- | :--- | :--- |
-| Main `H=96` Suite (`tab:main_h96`, `tab:paired_summary`, `tab:clean_h96`, `tab:mbb_ci_full`) | 12 models × 5 datasets (`H=96`), paired gains, `SF-Clean`, MBB 95% CIs | `python scripts/train_forecast.py --datasets ETTh1 ETTm1 Weather Air-Quality --horizons 96 --eta0 0.5 --epochs 60 --patience 8 --eval-batch 64 --chunk-size 256 --output results/stage45-formal/local` (for Electricity: `--datasets Electricity --epochs 80 --eval-batch 32`) |
-| Long-Horizon Robustness (`tab:long_horizon`, Fig. 2) | ETTh1 & Weather across `H in {192, 336, 720}`, seeds `{17, 43, 89}` | `python scripts/train_forecast.py --datasets ETTh1 Weather --horizons 192 336 720 --seeds 17 43 89 --eta0 0.5 --epochs 60 --patience 8 --eval-batch 64 --chunk-size 256 --output results/stage45-formal/long` |
-| SensorFault-Bench Transfer (`tab:sensorfault`) | 9 models × `{clean, robust}` × 3 seeds on external benchmark | `python scripts/eval_sensorfault.py --upstream <path-to-sensorfault-bench> --eta0 0.5 --seeds 17 43 89 --output results/stage45-sensorfault-local` |
-| Four Mechanism Diagnostics (`tab:fft_bands`, `tab:solver_swap` Panel A, `tab:gate_shift_spike`, Figs. 3 & 4) | `--diag 1 2 3 4`: key-kernel decay, spectral tertiles, locked-weight solver swaps, Parseval FFT bands, 30-checkpoint gate probe | `python scripts/run_diagnostics.py --diag 1 2 3 4 --output results/stage5-diagnostics` |
-| End-to-End Solver Controls (`tab:solver_swap` Panel B, `tab:e2e_solver_app`) | 60-epoch `itrans_learnable_scalar` & `itrans_diag_dual` vs. `itrans_full` (`Block-16` vs. `Dispersed-1`) | `python scripts/train_forecast.py --datasets ETTh1 Weather --horizons 96 --models itrans_learnable_scalar itrans_diag_dual --seeds 17 43 89 --eta0 0.5 --epochs 60 --patience 8 --eval-batch 64 --chunk-size 256 --output results/stage5-e2e-solver/cloud/results/main` then `python scripts/eval_e2e_solver.py --device cuda` |
-| Latency Frontier (`tab:latency_pareto`, Fig. 5) | Synchronized warmed-up `B=1` streaming vs. `B=32` batch-amortized P95 latency (`C=7..321`) | `python scripts/benchmark_latency.py --batch 1 --datasets ETTh1 Weather Air-Quality Electricity --output results/stage4-latency-b1` (and `--batch 32 --output results/stage4-latency`) |
-| Paper Tables, Macros & Figures | Regenerate all CSV/LaTeX tables, 195 macros, and vector PDFs | `python scripts/reporting/build_tables.py` and `python scripts/reporting/build_figures.py` |
+| Main `H=96` & Long-Horizon Suite (`480` trials) | 300 uniform 5-seed `H=96` trials (60 cells) + 180 long-horizon symmetric 10-model controls (`H in {192, 336, 720}`) | `python scripts/train_forecast.py --datasets ETTh1 ETTm1 Weather Air-Quality --horizons 96 --eta0 0.5 --epochs 60 --patience 8 --eval-batch 64 --chunk-size 256` |
+| SensorFault-Bench Transfer (`54` trials) | 9 models × `{clean, robust}` × 3 seeds on external ETTh1 benchmark | `python scripts/eval_sensorfault.py --upstream <path-to-sensorfault-bench> --eta0 0.5 --seeds 17 43 89` |
+| Phase 2 Controls (`99` trials) & E2E Solver (`12` trials) | 2×2 Anchor decomposition, matched iTrans `H>96`, `TTR-orig (q=1)`, and `learnable_scalar` / `diag_dual` | `python scripts/train_nn_phase2.py` & `python scripts/eval_e2e_solver.py --device cuda` |
+| Round 3 Prior/Init/Scaling (`109` + 4 B1 runs) | 5-way Kalman/Learnable-$\beta$ priors, `First-Valid`, `L=192`, 5-seed `MeaTS` | `python scripts/train_nn_round3_controls.py` & `python scripts/reporting/round3_analysis.py` |
+| Round 6 SEER 5-Seed Benchmark (`10` runs) | `SEER` (ICML 2026) under identical ETTh1/Weather 5-seed budget + RTX 4060 latency (`ChannelTokenFormer` excluded via 3 verified source-level barriers) | `python scripts/run_seer_baseline.py --datasets ETTh1 Weather --summarize --latency` |
+| Zero-Training Mechanistic & Statistical Audits | Base diagnostics (`--diag 1 2 3 4`), Dark-patch contraction, 6-regime gate, 114-cell OOD, Air-Quality heavy tails, `G_full=G_obs+G_miss` Rayleigh decomposition, Remark 1 Principal-Angle Rayleigh & $\widehat{\Gamma}$ dominance, MBB $B_{\mathrm{blk}}\in\{96,192,288\}$ & Circular Block Permutation, Unified RTX 4060 CUDA Graph latency | `python scripts/run_diagnostics.py --diag 1 2 3 4`, `scripts/run_nn_phase1_diagnostics.py`, `scripts/run_nn_round3_diagnostics.py`, `scripts/benchmark_unified_latency.py`, `scripts/run_nn_round5_audit.py`, `scripts/run_nn_round6_audit.py` |
+| Paper Tables, Macros & Vector Figures | Regenerate all base/revision CSVs, LaTeX tables (`Tables 1–14`, `S1–S38`), numerical macros & `Figure_1.pdf..Figure_6.pdf` | `python scripts/reporting/build_base_tables.py && python scripts/reporting/build_tables.py && python scripts/reporting/build_figures.py` |
 
-See `docs/REPRODUCIBILITY.md` for controlled ablations (`eta0 = 0`, causal LOCF vs. damped carrier, `crest_ralw`), seed schedules, and coverage verification checks.
+See `docs/REPRODUCIBILITY.md` for complete dataset split details, 764-run trial accounting, protocol definitions, and hardware latency calibration.
 
 ---
 
@@ -109,17 +128,11 @@ See `docs/REPRODUCIBILITY.md` for controlled ablations (`eta0 = 0`, causal LOCF 
 - `data/beijing_air_quality.zip` (72 channels across 12 stations, 1-hour cadence, UCI #501)
 
 ### Additional Public Benchmarks (Not Bundled Due to Size)
-To reproduce the remaining three benchmark datasets and external SensorFault-Bench transfer experiments, place the standard public files under `data/`:
+Place standard public CSVs under `data/` to reproduce the full five-dataset suite:
 - `data/ETTm1.csv` (ETT benchmark, 15-min cadence, 7 channels)
 - `data/weather.csv` (Max-Planck Biogeochemistry Weather benchmark, 10-min cadence, 21 channels)
 - `data/electricity.csv` (UCI ElectricityLoadDiagrams, 1-hour cadence, 321 channels)
 - Upstream `SensorFault-Bench` repository pinned at commit `f8f99f57d98e0f4780003a3c5512370e185b2aa6` (passed via `--upstream`)
 
 ### License
-This codebase is released under the **MIT License** (see `LICENSE`, `Copyright (c) 2026 Anonymous Authors`).
-
----
-
-## 5. Anonymous Review Notice
-
-This repository is an anonymized mirror prepared exclusively for double-blind peer review. Author names, affiliations, funding acknowledgments, and non-anonymized commit history have been removed. Upon acceptance, the complete deanonymized repository and pretrained model checkpoints will be released publicly.
+Released under the **MIT License** (see `LICENSE`, `Copyright (c) 2026 Zida Hao and Yubo Li`).

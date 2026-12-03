@@ -18,6 +18,8 @@ from rwttr.baselines import (
     CRESTModel,
     DLinearModel,
     ITransformerForecastModel,
+    MeaTSModel,
+    SEERForecastModel,
     TimefliesModel,
 )
 from rwttr.datasets import (
@@ -53,19 +55,25 @@ STAGE4_MODELS = (
     # Backbone 1: PatchTST
     "patch_linear",
     "patch_vanilla",
+    "patch_ttr_orig",
     "patch_hard",
     "patch_first",
     "patch_full",
     "patch_ablate_no_anchor",
+    "patch_ablate_phase_only",
+    "patch_ablate_ema_only",
     "patch_ablate_decay_only",
     "patch_ablate_no_consistency",
     # Backbone 2: iTransformer
     "itrans_linear",
     "itrans_vanilla",
+    "itrans_ttr_orig",
     "itrans_hard",
     "itrans_first",
     "itrans_full",
     "itrans_ablate_no_anchor",
+    "itrans_ablate_phase_only",
+    "itrans_ablate_ema_only",
     "itrans_ablate_decay_only",
     "itrans_ablate_no_consistency",
     # External baselines
@@ -73,7 +81,18 @@ STAGE4_MODELS = (
     "crest",
     "crib",
     "timeflies",
-) + ("crest_ralw", "itrans_learnable_scalar", "itrans_diag_dual") + tuple(
+) + ("crest_ralw", "itrans_learnable_scalar", "itrans_diag_dual") + (
+    "patch_kalman_static",
+    "patch_kalman_dyn",
+    "patch_learnable_beta",
+    "itrans_kalman_static",
+    "itrans_kalman_dyn",
+    "itrans_learnable_beta",
+    "patch_full_first_valid",
+    "itrans_full_first_valid",
+    "meats",
+    "seer",
+) + tuple(
     f"{backbone}_{ablation}"
     for backbone in ("patch", "itrans")
     for ablation in GATE_ABLATIONS
@@ -135,10 +154,20 @@ def build_stage4_model(name, channels, settings, fast_solve=True, cudagraph_scan
                 "patch_learnable_scalar", "patch_diag_dual"}:
         mode = "full" if "ablate" in name else variant
         return ForecastModel(mode, eta0=eta0, **kw)
+    if name == "patch_ttr_orig":
+        return ForecastModel("vanilla", anchored=False, **{**kw, "heads": 1})
     if name == "patch_ablate_no_anchor":
-        return ForecastModel("full", anchored=False, **kw)
+        return ForecastModel("full", anchored=False, eta0=eta0, **kw)
+    if name == "patch_ablate_phase_only":
+        return ForecastModel("full", anchored=True, ema=0.0, use_phase_init=True, eta0=eta0, **kw)
+    if name == "patch_ablate_ema_only":
+        return ForecastModel("full", anchored=True, ema=0.25, use_phase_init=False, eta0=eta0, **kw)
+    if name in {"patch_kalman_static", "patch_kalman_dyn", "patch_learnable_beta"}:
+        return ForecastModel("full", eta0=eta0, prior_mode=variant, **kw)
+    if name == "patch_full_first_valid":
+        return ForecastModel("full", eta0=eta0, init_mode="first_valid", **kw)
     if name == "patch_ablate_decay_only":
-        return ForecastModel("full", gate_mode="decay_only", **kw)
+        return ForecastModel("full", gate_mode="decay_only", eta0=eta0, **kw)
 
     if name == "itrans_linear":
         return ITransformerForecastModel("linear", **kw)
@@ -146,10 +175,67 @@ def build_stage4_model(name, channels, settings, fast_solve=True, cudagraph_scan
                 "itrans_learnable_scalar", "itrans_diag_dual"}:
         mode = "full" if "ablate" in name else variant
         return ITransformerForecastModel(mode, eta0=eta0, **kw)
+    if name == "itrans_ttr_orig":
+        return ITransformerForecastModel("vanilla", anchored=False, **{**kw, "heads": 1})
     if name == "itrans_ablate_no_anchor":
-        return ITransformerForecastModel("full", anchored=False, **kw)
+        return ITransformerForecastModel("full", anchored=False, eta0=eta0, **kw)
+    if name == "itrans_ablate_phase_only":
+        return ITransformerForecastModel("full", anchored=True, ema=0.0, use_phase_init=True, eta0=eta0, **kw)
+    if name == "itrans_ablate_ema_only":
+        return ITransformerForecastModel("full", anchored=True, ema=0.25, use_phase_init=False, eta0=eta0, **kw)
+    if name in {"itrans_kalman_static", "itrans_kalman_dyn", "itrans_learnable_beta"}:
+        return ITransformerForecastModel("full", eta0=eta0, prior_mode=variant, **kw)
+    if name == "itrans_full_first_valid":
+        return ITransformerForecastModel("full", eta0=eta0, init_mode="first_valid", **kw)
     if name == "itrans_ablate_decay_only":
-        return ITransformerForecastModel("full", gate_mode="decay_only", **kw)
+        return ITransformerForecastModel("full", gate_mode="decay_only", eta0=eta0, **kw)
+
+    if name == "meats":
+        return MeaTSModel(
+            lookback=settings.lookback,
+            horizon=settings.horizon,
+            num_layers=3 if channels == 21 else 1,
+            dropout=settings.dropout,
+        )
+
+    if name == "seer":
+        if channels == 21:
+            return SEERForecastModel(
+                channels=channels,
+                lookback=settings.lookback,
+                horizon=settings.horizon,
+                patch_len=16,
+                stride=16,
+                d_model=512,
+                d_ff=1024,
+                d_score=256,
+                e_layers=2,
+                n_heads=16,
+                dropout=0.2,
+                head_dropout=0.2,
+                num_experts=2,
+                k=2,
+                scaling=0.75,
+                score_threshold=0.2,
+            )
+        return SEERForecastModel(
+            channels=channels,
+            lookback=settings.lookback,
+            horizon=settings.horizon,
+            patch_len=16,
+            stride=8,
+            d_model=256,
+            d_ff=512,
+            d_score=32,
+            e_layers=1,
+            n_heads=16,
+            dropout=0.0,
+            head_dropout=0.1,
+            num_experts=8,
+            k=2,
+            scaling=0.5,
+            score_threshold=0.5,
+        )
 
     if name == "dlinear":
         return DLinearModel(lookback=settings.lookback, horizon=settings.horizon)

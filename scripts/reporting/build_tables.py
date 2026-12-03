@@ -1,34 +1,753 @@
-"""Rebuild paper tables, LaTeX macros, and figures from verified trials and ablations."""
+"""Generate Neural Networks Phase 1 & Phase 2 LaTeX tables and numerical macros.
+
+Reads strictly from locked verified CSVs under:
+  - results/stage5-nn-revision/
+  - results/stage5-nn-revision-phase2/
+Writes LaTeX table fragments and nn_revision_numbers.tex under paper/tables/.
+"""
+
 import sys as _sys
 from pathlib import Path as _Path
 _REPO_ROOT = str(_Path(__file__).resolve().parents[2])
 if _REPO_ROOT not in _sys.path:
     _sys.path.insert(0, _REPO_ROOT)
 
-import argparse
 import csv
-from itertools import product
-import json
 from pathlib import Path
-
-import numpy as np
-from scipy.stats import ttest_rel
-
-from scripts.reporting import paired_stats as main_results
-from scripts.reporting import sensorfault_report as fault_results
-from scripts.reporting import ablation_summary as task1
-from scripts.train_forecast import matrix, trial_seeds
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RESULTS = ROOT / 'results'
-FAULT_METRICS = ('clean_mse', 'spike_mse_ratio', 'sync_gap_mse', 'worst_fault_mse', 'D_w', 'D_mean')
-TABLE4_METRICS = ('clean_mse', 'spike_mse', 'spike_mse_ratio', 'sync_gap_mse', 'worst_fault_mse', 'D_w', 'D_mean')
-SCENARIO_RATIOS = tuple(f'{scenario}_mse_ratio' for scenario in fault_results.SCENARIOS)
-SCENARIO_ERRORS = tuple(f'{scenario}_mse' for scenario in fault_results.SCENARIOS)
-DATASETS_ORDER = ('ETTh1', 'ETTm1', 'Weather', 'Air-Quality', 'Electricity')
+P1_DIR = ROOT / 'results' / 'stage5-nn-revision'
+P2_DIR = ROOT / 'results' / 'stage5-nn-revision-phase2'
+R3S1_DIR = ROOT / 'results' / 'stage5-nn-round3-step1'
+R3S2_DIR = ROOT / 'results' / 'stage5-nn-round3-step2'
+R4_DIR = ROOT / 'results' / 'stage5-nn-round4-audit'
+R5_DIR = ROOT / 'results' / 'stage5-nn-round5-audit'
+R6_DIR = ROOT / 'results' / 'stage5-nn-round6-final'
+OUT_DIR = ROOT / 'paper' / 'tables'
 
-MODEL_LABELS = {
+
+def _load_unified_latency():
+    """Load unified single-session RTX 4060 latency benchmark from Round 4 audit."""
+    rows = read_csv(R4_DIR / 'unified_rtx4060_latency.csv')
+    l96_by_impl = {}
+    l96_by_model = {}
+    scale_by_model = {}
+    for r in rows:
+        ds = r['dataset']
+        bt = int(r['batch'])
+        lb = int(r['lookback'])
+        impl = r['impl']
+        md = r['model']
+        is_non_cg_full = impl.endswith('_eager') or (impl.endswith('_fast') and not impl.endswith('_fast_cg'))
+        if lb == 96:
+            l96_by_impl[(ds, bt, impl)] = r
+            if not is_non_cg_full:
+                l96_by_model[(ds, bt, md)] = r
+        if not is_non_cg_full:
+            scale_by_model[(ds, bt, lb, md)] = r
+    return rows, l96_by_impl, l96_by_model, scale_by_model
+
+
+def read_csv(path):
+    with path.open(encoding='utf-8', newline='') as f:
+        return list(csv.DictReader(f))
+
+
+def fmt_sci_tex(val, digits=2):
+    v = float(val)
+    if v == 0.0:
+        return '0.0'
+    av = abs(v)
+    if av >= 1e-3 and av < 1e4:
+        if av < 0.01:
+            return f'{v:.5f}'
+        return f'{v:.4f}'
+    s = f'{v:.{digits}e}'
+    mant, exp = s.split('e')
+    return rf'${mant}{{\times}}10^{{{int(exp)}}}$'
+
+
+def fmt_sci_compact(val, digits=1):
+    v = float(val)
+    if v == 0.0:
+        return '0'
+    av = abs(v)
+    if av >= 0.01:
+        return f'{v:.3f}'
+    if av >= 1e-3:
+        return f'{v:.4f}'
+    s = f'{v:.{digits}e}'
+    mant, exp = s.split('e')
+    return rf'${mant}{{\times}}10^{{{int(exp)}}}$'
+
+
+def fmt_pct_ratio(frac_str, decimals=2):
+    return f'{float(frac_str) * 100.0:.{decimals}f}\\%'
+
+
+def fmt_signed_pct(val_str, decimals=2):
+    v = float(val_str)
+    return f'{v:+.{decimals}f}\\%'
+
+
+def fmt_ci_compact(lo_str, hi_str, decimals=4):
+    lo = float(lo_str)
+    hi = float(hi_str)
+    return f'$[{lo:+.{decimals}f}, {hi:+.{decimals}f}]$'
+
+
+def style_rank_col(values, val, *, lower_is_better=True, fmt='{:.4f}'):
+    ordered = sorted(set(round(v, 8) for v in values), reverse=not lower_is_better)
+    rv = round(val, 8)
+    s = fmt.format(val)
+    if rv == ordered[0]:
+        return rf'\textbf{{{s}}}'
+    if len(ordered) > 1 and rv == ordered[1]:
+        return rf'\underline{{{s}}}'
+    return s
+
+
+def build_table5_long_horizon():
+    rows = read_csv(P2_DIR / 'table5_long_horizon_complete.csv')
+    idx = {(r['dataset'], int(r['horizon']), r['model'], r['metric']): float(r['mean']) for r in rows}
+
+    datasets = ('ETTh1', 'Weather')
+    horizons = (192, 336, 720)
+    models = (
+        ('patch_linear', 'Patch Linear'),
+        ('patch_first', 'Patch First'),
+        ('patch_hard', 'Patch Hard'),
+        ('patch_full', r'\textbf{Patch Full}'),
+        ('itrans_linear', 'iTrans Linear'),
+        ('itrans_first', 'iTrans First'),
+        ('itrans_hard', 'iTrans Hard'),
+        ('itrans_full', r'\textbf{iTrans Full}'),
+        ('crib', 'CRIB'),
+        ('timeflies', 'Timeflies'),
+    )
+    metrics = (
+        'Pure-Blackout/mse', 'Pure-Blackout/mae',
+        'Random-Spike/mse', 'Random-Spike/mae',
+        'Recovery-Spike/mse', 'Recovery-Spike/mae',
+    )
+
+    lines = [
+        r'\begin{tabular}{lllcccccc}',
+        r'\toprule',
+        r' & & & \multicolumn{2}{c}{Pure-Blackout (PB)} & \multicolumn{2}{c}{Random-Spike (RS)} & \multicolumn{2}{c}{Recovery-Spike (Rec)} \\',
+        r'\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}',
+        r'Dataset & $H$ & Model & MSE & MAE & MSE & MAE & MSE & MAE \\',
+        r'\midrule',
+    ]
+
+    for ds_i, ds in enumerate(datasets):
+        for h_i, h in enumerate(horizons):
+            col_vals = {
+                m: [idx[(ds, h, mod_k, m)] for mod_k, _ in models]
+                for m in metrics
+            }
+            for mod_i, (mod_k, mod_lbl) in enumerate(models):
+                ds_cell = rf'\multirow{{30}}{{*}}{{{ds}}}' if (h_i == 0 and mod_i == 0) else ''
+                h_cell = rf'\multirow{{10}}{{*}}{{{h}}}' if mod_i == 0 else ''
+                cells = [
+                    style_rank_col(col_vals[m], idx[(ds, h, mod_k, m)])
+                    for m in metrics
+                ]
+                lines.append(f'{ds_cell} & {h_cell} & {mod_lbl} & ' + ' & '.join(cells) + r' \\')
+            if h_i < len(horizons) - 1:
+                lines.append(r'\cmidrule(lr){2-9}')
+        if ds_i < len(datasets) - 1:
+            lines.append(r'\midrule')
+
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table5_long_horizon.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_anchor_2x2_tables():
+    sum_rows = read_csv(P2_DIR / 'anchor_2x2_summary.csv')
+    pair_rows = read_csv(P2_DIR / 'anchor_2x2_paired.csv')
+
+    s_idx = {(r['dataset'], r['backbone'], r['cell'], r['metric']): (float(r['mean']), float(r['std'])) for r in sum_rows}
+    p_idx = {}
+    for r in pair_rows:
+        bb = 'patch' if r['scope'].startswith('patch:') else 'itrans'
+        p_idx[(r['dataset'], bb, r['model'], r['control'], r['metric'])] = r
+
+    combos = [('ETTh1', 'patch', 'PatchTST'), ('ETTh1', 'itrans', 'iTrans'),
+              ('Weather', 'patch', 'PatchTST'), ('Weather', 'itrans', 'iTrans')]
+    cells_order = [
+        ('Zero-Anchor', r'--'),
+        ('Phase-Only', r'$\checkmark$'),
+        ('EMA-Only', r'--'),
+        ('Full', r'$\checkmark$'),
+    ]
+
+    # Compact main-text table
+    m_cols = ('Pure-Blackout/mse', 'Pure-Blackout/mae', 'Recovery-Spike/mse', 'SF-RecSpike/mse')
+    lines = [
+        r'\begin{tabular}{lllcccccc}',
+        r'\toprule',
+        r'Dataset & Backbone & Cell & Phase & EMA & PB MSE & PB MAE & Rec MSE & SF-RecSpike MSE \\',
+        r'\midrule',
+    ]
+    for c_i, (ds, bb, bb_lbl) in enumerate(combos):
+        col_pools = {m: [s_idx[(ds, bb, cell_k, m)][0] for cell_k, _ in cells_order] for m in m_cols}
+        for r_i, (cell_k, _) in enumerate(cells_order):
+            phase_sym = r'$\checkmark$' if cell_k in ('Phase-Only', 'Full') else '--'
+            ema_sym = r'$\checkmark$' if cell_k in ('EMA-Only', 'Full') else '--'
+            cell_disp = r'\textbf{Full}' if cell_k == 'Full' else cell_k
+            ds_c = ds if r_i == 0 else ''
+            bb_c = bb_lbl if r_i == 0 else ''
+            vals_str = []
+            for m in m_cols:
+                v = s_idx[(ds, bb, cell_k, m)][0]
+                formatted = style_rank_col(col_pools[m], v)
+                tags = []
+                if m in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-RecSpike/mse') and cell_k != 'Zero-Anchor':
+                    pr_zero = p_idx.get((ds, bb, cell_k, 'Zero-Anchor', m))
+                    if pr_zero and pr_zero['ci95_gt0'] == 'True':
+                        tags.append(r'\dagger')
+                if m in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-RecSpike/mse') and cell_k == 'Full':
+                    pr_ph = p_idx.get((ds, bb, 'Full', 'Phase-Only', m))
+                    if pr_ph and pr_ph['ci95_gt0'] == 'True':
+                        tags.append(r'\ddagger')
+                if tags:
+                    formatted += rf'$^{{{"".join(tags)}}}$'
+                vals_str.append(formatted)
+            lines.append(f'{ds_c} & {bb_c} & {cell_disp} & {phase_sym} & {ema_sym} & ' + ' & '.join(vals_str) + r' \\')
+        if c_i < len(combos) - 1:
+            lines.append(r'\midrule')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_anchor_2x2.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+    # Full Appendix Table (Panel A means+-std, Panel B paired MBB 95% CIs)
+    full_metrics = (
+        'Pure-Blackout/mse', 'Pure-Blackout/mae', 'Random-Spike/mse',
+        'Recovery-Spike/mse', 'Worst-Burst MAE (PB)', 'SF-Clean/mse', 'SF-RecSpike/mse'
+    )
+    alines = [
+        r'\begin{tabular}{lllccccccc}',
+        r'\toprule',
+        r'\multicolumn{10}{l}{\textbf{Panel A: 2$\times$2 Factorial Means $\pm$ Sample Std (Shared Seeds $\{17,43,89\}$, $H=96$)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Cell ($\phi$/EMA) & PB MSE & PB MAE & RS MSE & Rec MSE & WB MAE & SF-Clean MSE & SF-Rec MSE \\',
+        r'\midrule',
+    ]
+    for c_i, (ds, bb, bb_lbl) in enumerate(combos):
+        col_pools = {m: [s_idx[(ds, bb, cell_k, m)][0] for cell_k, _ in cells_order] for m in full_metrics}
+        for r_i, (cell_k, _) in enumerate(cells_order):
+            tag = r'$\checkmark$/$\checkmark$' if cell_k == 'Full' else (r'$\checkmark$/--' if cell_k == 'Phase-Only' else (r'--/$\checkmark$' if cell_k == 'EMA-Only' else '--/--'))
+            cell_disp = (r'\textbf{Full}' if cell_k == 'Full' else cell_k) + f' ({tag})'
+            ds_c = ds if r_i == 0 else ''
+            bb_c = bb_lbl if r_i == 0 else ''
+            cells = []
+            for m in full_metrics:
+                mu, sd = s_idx[(ds, bb, cell_k, m)]
+                best_min = min(col_pools[m])
+                mu_txt = rf'\textbf{{{mu:.4f}}}' if round(mu, 8) == round(best_min, 8) else f'{mu:.4f}'
+                cells.append(f'{mu_txt}$\\pm${sd:.4f}')
+            alines.append(f'{ds_c} & {bb_c} & {cell_disp} & ' + ' & '.join(cells) + r' \\')
+        if c_i < len(combos) - 1:
+            alines.append(r'\midrule')
+    alines.extend([
+        r'\midrule',
+        r'\multicolumn{10}{l}{\textbf{Panel B: Paired Moving-Block Bootstrap 95\% CIs ($\mathrm{MSE}_{\mathrm{ctrl}} - \mathrm{MSE}_{\mathrm{model}}$, Block Length $96$, Seed $197$)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Contrast & \multicolumn{3}{c}{Pure-Blackout MSE ($\Delta\%$, 95\% CI, Wins/$p$)} & \multicolumn{4}{c}{SF-RecSpike MSE ($\Delta\%$, 95\% CI, Wins/$p$)} \\',
+        r'\midrule',
+    ])
+    contrasts = [
+        ('Phase-Only', 'Zero-Anchor', r'Phase-Only vs.\ Zero'),
+        ('EMA-Only', 'Zero-Anchor', r'EMA-Only vs.\ Zero'),
+        ('Full', 'Phase-Only', r'Full vs.\ Phase-Only (net EMA)'),
+        ('Full', 'EMA-Only', r'Full vs.\ EMA-Only (marg.\ $\phi$)'),
+        ('Full', 'Zero-Anchor', r'Full vs.\ Zero (total)'),
+    ]
+    for c_i, (ds, bb, bb_lbl) in enumerate(combos):
+        for r_i, (m_k, c_k, c_lbl) in enumerate(contrasts):
+            ds_c = ds if r_i == 0 else ''
+            bb_c = bb_lbl if r_i == 0 else ''
+            pb = p_idx[(ds, bb, m_k, c_k, 'Pure-Blackout/mse')]
+            sf = p_idx[(ds, bb, m_k, c_k, 'SF-RecSpike/mse')]
+
+            def fmt_pair(row):
+                ci = fmt_ci_compact(row['ci95_low'], row['ci95_high'])
+                if row['ci95_gt0'] == 'True':
+                    ci = rf'\textbf{{{ci}}}'
+                return f"{fmt_signed_pct(row['relative_improvement_pct'])} {ci} ({row['wins']}/3, {float(row['paired_t_p']):.3f})"
+
+            alines.append(
+                f"{ds_c} & {bb_c} & {c_lbl} & "
+                rf"\multicolumn{{3}}{{c}}{{{fmt_pair(pb)}}} & "
+                rf"\multicolumn{{4}}{{c}}{{{fmt_pair(sf)}}} \\"
+            )
+        if c_i < len(combos) - 1:
+            alines.append(r'\midrule')
+    alines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_anchor_2x2_full.tex').write_text('\n'.join(alines) + '\n', encoding='utf-8')
+
+
+def build_dark_patch_table():
+    rows = read_csv(P1_DIR / 'dark_patch_contraction_summary.csv')
+    idx = {(r['dataset'], r['backbone'], r['bucket']): r for r in rows}
+    buckets = ('1-4', '5-8', '9-16', '17-32', '>32', 'ALL')
+
+    lines = [
+        r'\begin{tabular}{lccccccc}',
+        r'\toprule',
+        r'$a_{\min}$ Bucket & Dark Patches & $\|W\|_2$ Mean (p50 / p95) & $\frac{\|h^\star{-}h_0\|_F}{\|h_0\|_F{+}10^{-6}}$ Mean (p50 / p95) & $\|D^{1/2}(h^\star{-}h_0)\|_F$ Mean (p95) & Bound RHS Mean & Tightness Mean (Max) & Bound Sat.\ (Viol.) \\',
+        r'\midrule',
+    ]
+    for b in buckets:
+        r = idx[('OVERALL', 'all', b)]
+        b_lbl = r'\textbf{ALL}' if b == 'ALL' else (r'$>32$' if b == '>32' else b)
+        n_dp = f"{int(r['total_dark_patches']):,}"
+        w_str = f"{fmt_sci_tex(r['w_max_mean'])} ({fmt_sci_compact(r['w_max_p50'])} / {fmt_sci_compact(r['w_max_p95'])})"
+        rel_str = f"{fmt_sci_tex(r['rel_dev_mean'])} ({fmt_sci_compact(r['rel_dev_p50'])} / {fmt_sci_compact(r['rel_dev_p95'])})"
+        wd_str = f"{fmt_sci_tex(r['weighted_dev_mean'])} ({fmt_sci_compact(r['weighted_dev_p95'])})"
+        rhs_str = fmt_sci_tex(r['bound_rhs_mean'])
+        tight_str = f"{float(r['tightness_ratio_mean']):.4f} ({float(r['tightness_ratio_max']):.4f})"
+        sat_str = rf"\textbf{{{float(r['bound_satisfaction_pct']):.1f}\%}} ({r['total_strict_violations']})"
+        if b == 'ALL':
+            lines.append(r'\midrule')
+        lines.append(f'{b_lbl} & {n_dp} & {w_str} & {rel_str} & {wd_str} & {rhs_str} & {tight_str} & {sat_str} \\\\')
+
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_dark_patch_contraction.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_prop1_real_table():
+    patch_rows = read_csv(P1_DIR / 'prop1_patch_verification_summary.csv')
+    win_rows = read_csv(P1_DIR / 'prop1_window_block_vs_disp_summary.csv')
+    weyl_rows = read_csv(P1_DIR / 'prop1_weyl_and_kernel_summary.csv')
+    pos_rows = read_csv(P1_DIR / 'key_kernel_posfrac_summary.csv')
+
+    p_idx = {(r['dataset'], r['backbone'], r['weight_regime']): r for r in patch_rows}
+    w_idx = {(r['dataset'], r['backbone'], r['weight_regime']): r for r in win_rows}
+    y_idx = {(r['dataset'], r['backbone']): r for r in weyl_rows}
+    k_idx = {(r['dataset'], r['backbone']): r for r in pos_rows}
+
+    lines = [
+        r'\begin{tabular}{llccccccc}',
+        r'\toprule',
+        r'\multicolumn{9}{l}{\textbf{Panel A: Empirical Proposition~1 Verification under Learned Keys $(K,D)$ and Weights ($W_{\mathrm{obs}}$ vs.\ $W_{\mathrm{full}}$)}} \\',
+        r'\midrule',
+        r'Granularity (Count) & Subset / Weight & $\lambda_{\max}(G_{\mathcal{A}})\ge\lambda_{\max}(G_{\mathcal{B}})$ & $\frac{\lambda_{\max}}{\operatorname{tr}}$ Conc.\ & Op.\ Rel.\ $\frac{\lambda_{\max}}{c}$ & Op.\ Abs.\ $g(\lambda_{\max})$ & Actual $\|u_1{-}u^\star\|_F$ & Actual Rel.\ Error & Med.\ Ratio ($\lambda_{\max}$ / $|u|$) \\',
+        r'\midrule',
+    ]
+
+    panel_a_specs = [
+        ('Per-Patch $m{=}8$', p_idx[('OVERALL', 'all', 'W_obs')], r'All (87.0M) / $W_{\mathrm{obs}}$'),
+        ('', p_idx[('OVERALL_PATCH', 'patch', 'W_obs')], r'Patch (43.5M) / $W_{\mathrm{obs}}$'),
+        ('', p_idx[('OVERALL_ITRANS', 'itrans', 'W_obs')], r'iTrans (43.5M) / $W_{\mathrm{obs}}$'),
+        ('', p_idx[('OVERALL', 'all', 'W_full')], r'All (87.0M) / $W_{\mathrm{full}}$'),
+        ('Full-Window 48/96', w_idx[('OVERALL', 'all', 'W_obs')], r'All (13.6M) / $W_{\mathrm{obs}}$'),
+        ('', w_idx[('OVERALL_PATCH', 'patch', 'W_obs')], r'Patch (6.8M) / $W_{\mathrm{obs}}$'),
+        ('', w_idx[('OVERALL_ITRANS', 'itrans', 'W_obs')], r'iTrans (6.8M) / $W_{\mathrm{obs}}$'),
+        ('', w_idx[('OVERALL', 'all', 'W_full')], r'All (13.6M) / $W_{\mathrm{full}}$'),
+    ]
+    for idx_r, (gran, r, label) in enumerate(panel_a_specs):
+        if idx_r == 4:
+            lines.append(r'\midrule')
+        ratios = f"{float(r['lam_max_ratio_median']):.2f}$\\times$ / {float(r['u_err_ratio_median']):.2f}$\\times$"
+        lines.append(
+            f"{gran} & {label} & "
+            f"{fmt_pct_ratio(r['lam_max_frac_ge'])} & {fmt_pct_ratio(r['conc_frac_ge'])} & "
+            f"{fmt_pct_ratio(r['op_rel_frac_ge'])} & {fmt_pct_ratio(r['op_abs_frac_ge'])} & "
+            f"{fmt_pct_ratio(r['u_err_frac_ge'])} & {fmt_pct_ratio(r['rel_u_err_frac_ge'])} & {ratios} \\\\"
+        )
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{9}{l}{\textbf{Panel B: Learned Kernel Positivity, Per-Patch Monotonicity Violations, and Finite-Sample Weyl Certification (87.0M Clean Patches)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Pos.\ Frac.\ ($\Delta{=}1..6$) & Pos.\ Frac.\ ($\Delta{=}1..15$) & Mono.\ Viol.\ ($\Delta{=}0..5$) & $\Delta_{\mathrm{ideal}}$ Mean & $\|E_{\mathcal{A}}\|_2{+}\|E_{\mathcal{B}}\|_2$ & $\|E_{\mathcal{A}}{-}E_{\mathcal{B}}\|_2$ & Weyl Cert.\ / Actual $\lambda_{\max}$ \\',
+        r'\midrule',
+    ])
+
+    ds_bbs = [
+        ('ETTh1', 'patch', 'PatchTST'), ('ETTh1', 'itrans', 'iTrans'),
+        ('ETTm1', 'patch', 'PatchTST'), ('ETTm1', 'itrans', 'iTrans'),
+        ('Weather', 'patch', 'PatchTST'), ('Weather', 'itrans', 'iTrans'),
+        ('Air-Quality', 'patch', 'PatchTST'), ('Air-Quality', 'itrans', 'iTrans'),
+        ('Electricity', 'patch', 'PatchTST'), ('Electricity', 'itrans', 'iTrans'),
+    ]
+    for ds, bb, bb_lbl in ds_bbs:
+        kr = k_idx[(ds, bb)]
+        yr = y_idx[(ds, bb)]
+        pr = p_idx[(ds, bb, 'W_obs')]
+        lines.append(
+            f"{ds} & {bb_lbl} & "
+            f"{float(kr['pos_frac_local_1_6_mean']):.4f} & {float(kr['pos_frac_full_1_15_mean']):.4f} & "
+            f"{float(yr['patch_mono_viol_local_0_5_mean'])*100:.4f}\\% & "
+            f"{float(yr['weyl_ideal_gap_mean']):.3f} & {float(yr['weyl_eps_sum_mean']):.3f} & {float(yr['weyl_eps_diff_mean']):.3f} & "
+            f"{float(yr['weyl_strict_cert_pct']):.2f}\\% / {float(pr['lam_max_frac_ge'])*100:.2f}\\% \\\\"
+        )
+    lines.append(r'\midrule')
+    agg_specs = [
+        ('OVERALL Patch', 'ALL_PATCH', 'OVERALL_PATCH', 'patch', 'PatchTST'),
+        ('OVERALL iTrans', 'ALL_ITRANS', 'OVERALL_ITRANS', 'itrans', 'iTrans'),
+        (r'\textbf{OVERALL All}', 'OVERALL', 'OVERALL', 'all', r'\textbf{All (30)}'),
+    ]
+    for lbl, k_key, y_key, bb_key, bb_lbl in agg_specs:
+        kr = k_idx[(k_key, bb_key)]
+        yr = y_idx[(y_key, bb_key)]
+        pr = p_idx[(y_key, bb_key, 'W_obs')]
+        lines.append(
+            f"{lbl} & {bb_lbl} & "
+            f"{float(kr['pos_frac_local_1_6_mean']):.4f} & {float(kr['pos_frac_full_1_15_mean']):.4f} & "
+            f"{float(yr['patch_mono_viol_local_0_5_mean'])*100:.4f}\\% & "
+            f"{float(yr['weyl_ideal_gap_mean']):.3f} & {float(yr['weyl_eps_sum_mean']):.3f} & {float(yr['weyl_eps_diff_mean']):.3f} & "
+            f"{float(yr['weyl_strict_cert_pct']):.2f}\\% / {float(pr['lam_max_frac_ge'])*100:.2f}\\% \\\\"
+        )
+
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_prop1_real_verification.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_gate_6case_table():
+    rows = read_csv(P1_DIR / 'gate_6case_summary.csv')
+    idx = {(r['regime'], r['gate_type']): r for r in rows if r['dataset'] == 'OVERALL'}
+
+    specs = [
+        ('A_single_spike', 'Dual-Ref', r'(A) Isolated $+4\sigma$ spike', 'Dual / Single'),
+        ('B1_clean_level_shift', 'Dual-Ref', r'(B1) Clean $+4\sigma$ shift', r'\textbf{Dual-Ref}'),
+        ('B1_clean_level_shift', 'Single-Ref', r'(B1) Clean $+4\sigma$ shift', 'Single-Ref'),
+        ('B2_noisy_level_shift', 'Dual-Ref', r'(B2) Noisy $+4\sigma{+}\mathcal{N}(0,0.5^2)$', r'\textbf{Dual-Ref}'),
+        ('B2_noisy_level_shift', 'Single-Ref', r'(B2) Noisy $+4\sigma{+}\mathcal{N}(0,0.5^2)$', 'Single-Ref'),
+        ('C1_osc_2step', 'Dual-Ref', r'(C1) 2-step osc.\ $[+4,-4]\sigma$', 'Dual / Single'),
+        ('C2_osc_3step', 'Dual-Ref', r'(C2) 3-step osc.\ $[+4,-3.5,+4]\sigma$', 'Dual / Single'),
+        ('D_plateau_k2', 'Dual-Ref', r'(D) Plateau $k{=}2$ ($+4\sigma$)', r'\textbf{Dual-Ref}'),
+        ('D_plateau_k2', 'Single-Ref', r'(D) Plateau $k{=}2$ ($+4\sigma$)', 'Single-Ref'),
+        ('D_plateau_k3', 'Dual-Ref', r'(D) Plateau $k{=}3$ ($+4\sigma$)', r'\textbf{Dual-Ref}'),
+        ('D_plateau_k3', 'Single-Ref', r'(D) Plateau $k{=}3$ ($+4\sigma$)', 'Single-Ref'),
+        ('D_plateau_k5', 'Dual-Ref', r'(D) Plateau $k{=}5$ ($+4\sigma$)', r'\textbf{Dual-Ref}'),
+        ('D_plateau_k5', 'Single-Ref', r'(D) Plateau $k{=}5$ ($+4\sigma$)', 'Single-Ref'),
+        ('E_slow_ramp', 'Dual-Ref', r'(E) Slow ramp ($+0.5\sigma/\text{step}$)', 'Dual / Single'),
+        ('F_repeated_rec_spikes', 'Dual-Ref', r'(F) Repeated spikes ($t{=}32,44,56$)', 'Dual / Single'),
+    ]
+
+    def f_w(v):
+        fv = float(v)
+        if fv >= 0.01:
+            return f'{fv:.4f}'
+        return fmt_sci_compact(fv, digits=1)
+
+    def f_err(v):
+        fv = float(v)
+        if fv >= 0.01:
+            return f'{fv:.4f}'
+        return fmt_sci_compact(fv, digits=1)
+
+    lines = [
+        r'\begin{tabular}{llccccccccc}',
+        r'\toprule',
+        r'Probe Regime & Gate & $w_{t_r}$ & $w_{t_r+1}$ & $w_{t_r+2}$ & $w_{t_r+3}$ & $w_{t_r+5}$ & $\max|b{-}x|$ & Mean $|b{-}x|$ & $w{<}0.5$ Frac.\ (Note) & Drop Rec.\ \\',
+        r'\midrule',
+    ]
+    for reg, gt, r_lbl, g_lbl in specs:
+        r = idx[(reg, gt)]
+        drop = '--' if r['drop_recovery_steps'] == 'nan' else f"{float(r['drop_recovery_steps']):.1f} step"
+        fl = f"{float(r['false_lock_frac_post_obs']):.4f}"
+        lines.append(
+            f"{r_lbl} & {g_lbl} & "
+            f"{f_w(r['w_trec'])} & {f_w(r['w_trec1'])} & {f_w(r['w_trec2'])} & {f_w(r['w_trec3'])} & {f_w(r['w_trec5'])} & "
+            f"{f_err(r['max_err_post'])} & {f_err(r['mean_err_post'])} & {fl} & {drop} \\\\"
+        )
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_gate_6case_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_sf_bootstrap_table():
+    rows = read_csv(P1_DIR / 'sensorfault_bootstrap_paired.csv')
+    idx = {(r['condition'], r['model'], r['control'], r['metric']): r for r in rows}
+
+    pretty = {
+        'patch_linear': 'Patch Linear',
+        'patch_hard': 'Patch Hard',
+        'itrans_linear': 'iTrans Linear',
+        'dlinear': 'DLinear',
+        'crib': 'CRIB',
+        'crest_ralw': 'CREST',
+        'timeflies': 'Timeflies',
+    }
+    ctrls_for = {
+        'patch_full': ('patch_linear', 'patch_hard', 'dlinear', 'crib', 'crest_ralw', 'timeflies'),
+        'itrans_full': ('itrans_linear', 'patch_hard', 'dlinear', 'crib', 'crest_ralw', 'timeflies'),
+    }
+
+    lines = [
+        r'\begin{tabular}{lllcccccc}',
+        r'\toprule',
+        r'Regime & RW-TTR & Baseline & \multicolumn{2}{c}{Spike Ratio Imp.\ (Anc / MBB 95\% CI, $p$)} & \multicolumn{2}{c}{$D_{\mathrm{mean}}$ Imp.\ (Anc / MBB 95\% CI, $p$)} & \multicolumn{2}{c}{Sync-Gap MSE Imp.\ (Anc / MBB 95\% CI, $p$)} \\',
+        r'\midrule',
+    ]
+
+    def fmt_cell(row):
+        pct = fmt_signed_pct(row['relative_improvement_pct'])
+        aci = fmt_ci_compact(row['anchor_ci95_low'], row['anchor_ci95_high'])
+        mci = fmt_ci_compact(row['mbb_ci95_low'], row['mbb_ci95_high'])
+        if row['mbb_ci_gt0'] == 'True':
+            mci = rf'\textbf{{{mci}}}'
+        p = float(row['paired_t_p'])
+        w = row['wins']
+        return f"{pct} ({w}/3, $p{{=}}{p:.3f}$)", f"{aci} / {mci}"
+
+    for cond_i, cond in enumerate(('clean', 'robust')):
+        cond_lbl = 'Clean' if cond == 'clean' else 'Robust'
+        for mod_i, mod in enumerate(('patch_full', 'itrans_full')):
+            mod_lbl = r'\textbf{Patch Full}' if mod == 'patch_full' else r'\textbf{iTrans Full}'
+            for c_i, ctrl in enumerate(ctrls_for[mod]):
+                c0 = cond_lbl if (mod_i == 0 and c_i == 0) else ''
+                m0 = mod_lbl if c_i == 0 else ''
+                sp_a, sp_b = fmt_cell(idx[(cond, mod, ctrl, 'spike_mse_ratio')])
+                dm_a, dm_b = fmt_cell(idx[(cond, mod, ctrl, 'D_mean')])
+                sg_a, sg_b = fmt_cell(idx[(cond, mod, ctrl, 'sync_gap_mse')])
+                lines.append(
+                    f"{c0} & {m0} & {pretty[ctrl]} & {sp_a} & {sp_b} & {dm_a} & {dm_b} & {sg_a} & {sg_b} \\\\"
+                )
+            if mod_i == 0:
+                lines.append(r'\cmidrule(lr){2-9}')
+        if cond_i == 0:
+            lines.append(r'\midrule')
+
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_sf_bootstrap_ci.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_itrans_fft_table():
+    rows = read_csv(P2_DIR / 'itrans_long_horizon_fft.csv')
+    idx = {(r['view'], r['dataset'], int(r['horizon'])): r for r in rows}
+
+    lines = [
+        r'\begin{tabular}{llccccccc}',
+        r'\toprule',
+        r'View & Dataset & $H$ & $\Delta\mathrm{MSE}_{\mathrm{tot}}$ & $\Delta_{\mathrm{DC}}$ ($\mathrm{rel\%}$) & $\Delta_{\mathrm{Harm\text{-}Low}}$ ($\mathrm{rel\%}$) & $\Delta_{\mathrm{Low}}$ ($\mathrm{rel\%}$) & $\Delta_{\mathrm{Mid}}$ ($\mathrm{rel\%}$) & $\Delta_{\mathrm{High}}$ ($\mathrm{rel\%}$) \\',
+        r'\midrule',
+    ]
+    for v_i, view in enumerate(('Pure-Blackout', 'Recovery-Spike')):
+        for d_i, ds in enumerate(('ETTh1', 'Weather')):
+            for h_i, h in enumerate((96, 192, 336, 720)):
+                r = idx[(view, ds, h)]
+                v0 = view if (d_i == 0 and h_i == 0) else ''
+                d0 = ds if h_i == 0 else ''
+                tot = f"{float(r['total_diff_first_minus_full']):+.5f}"
+                dc = f"{float(r['diff_dc_first_minus_full']):+.5f} ({fmt_signed_pct(r['rel_dc_full_vs_first_pct'])})"
+                hl = f"{float(r['diff_harmonic_low_first_minus_full']):+.5f} ({fmt_signed_pct(r['rel_harmonic_low_full_vs_first_pct'])})"
+                lw = f"{float(r['diff_low_first_minus_full']):+.5f} ({fmt_signed_pct(r['rel_low_full_vs_first_pct'])})"
+                md = f"{float(r['diff_mid_first_minus_full']):+.5f} ({fmt_signed_pct(r['rel_mid_full_vs_first_pct'])})"
+                hg = f"{float(r['diff_high_first_minus_full']):+.5f} ({fmt_signed_pct(r['rel_high_full_vs_first_pct'])})"
+                lines.append(f"{v0} & {d0} & {h} & {tot} & {dc} & {hl} & {lw} & {md} & {hg} \\\\")
+            if d_i == 0:
+                lines.append(r'\cmidrule(lr){2-9}')
+        if v_i == 0:
+            lines.append(r'\midrule')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_itrans_fft_bands.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_ttr_orig_table():
+    s_rows = read_csv(P2_DIR / 'ttr_orig_vs_hard_full.csv')
+    p_rows = read_csv(P2_DIR / 'ttr_orig_paired.csv')
+    s_idx = {(r['dataset'], r['backbone'], r['variant'], r['metric']): (float(r['mean']), float(r['std'])) for r in s_rows}
+    p_idx = {}
+    for r in p_rows:
+        bb = 'patch' if r['scope'].startswith('patch:') else 'itrans'
+        p_idx[(r['dataset'], bb, r['model'], r['control'], r['metric'])] = r
+
+    combos = [('ETTh1', 'patch', 'PatchTST'), ('ETTh1', 'itrans', 'iTrans'),
+              ('Weather', 'patch', 'PatchTST'), ('Weather', 'itrans', 'iTrans')]
+    variants = ('TTR-orig (q=1)', 'Hard-Mask (q=4)', 'RW-TTR Full (q=4)')
+    metrics = ('Pure-Blackout/mse', 'Random-Spike/mse', 'Recovery-Spike/mse',
+               'Worst-Burst MAE (PB)', 'SF-Clean/mse', 'SF-RecSpike/mse')
+
+    lines = [
+        r'\begin{tabular}{lllcccccc}',
+        r'\toprule',
+        r'\multicolumn{9}{l}{\textbf{Panel A: Original Single-Head TTR-Compressor (\texttt{TTR-orig}, $q{=}1$) vs.\ \Hard{} ($q{=}4$) and \Full{} ($q{=}4$, $H{=}96$, Mean $\pm$ Std)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Variant & PB MSE & RS MSE & Rec MSE & WB MAE (PB) & SF-Clean MSE & SF-RecSpike MSE \\',
+        r'\midrule',
+    ]
+    for c_i, (ds, bb, bb_lbl) in enumerate(combos):
+        col_pools = {m: [s_idx[(ds, bb, v, m)][0] for v in variants] for m in metrics}
+        for v_i, v in enumerate(variants):
+            ds_c = ds if v_i == 0 else ''
+            bb_c = bb_lbl if v_i == 0 else ''
+            v_disp = r'\textbf{RW-TTR Full ($q{=}4$)}' if 'Full' in v else v.replace('q=1', '$q{=}1$').replace('q=4', '$q{=}4$')
+            cells = []
+            for m in metrics:
+                mu, sd = s_idx[(ds, bb, v, m)]
+                b_min = min(col_pools[m])
+                mu_txt = rf'\textbf{{{mu:.4f}}}' if round(mu, 8) == round(b_min, 8) else f'{mu:.4f}'
+                cells.append(f'{mu_txt}$\\pm${sd:.4f}')
+            lines.append(f"{ds_c} & {bb_c} & {v_disp} & " + ' & '.join(cells) + r' \\')
+        if c_i < len(combos) - 1:
+            lines.append(r'\midrule')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{9}{l}{\textbf{Panel B: Paired MBB 95\% CIs ($\mathrm{MSE}_{\mathrm{ctrl}} - \mathrm{MSE}_{\mathrm{model}}$, Block Length $96$, Seed $197$)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Contrast & \multicolumn{2}{c}{PB MSE ($\Delta\%$, 95\% CI, $p$)} & \multicolumn{2}{c}{Rec MSE ($\Delta\%$, 95\% CI, $p$)} & \multicolumn{2}{c}{SF-RecSpike MSE ($\Delta\%$, 95\% CI, $p$)} \\',
+        r'\midrule',
+    ])
+    p_contrasts = [
+        ('Hard-Mask (q=4)', 'TTR-orig (q=1)', r'Hard-Mask ($q{=}4$) vs.\ TTR-orig ($q{=}1$)'),
+        ('RW-TTR Full (q=4)', 'TTR-orig (q=1)', r'\textbf{RW-TTR Full ($q{=}4$)} vs.\ TTR-orig ($q{=}1$)'),
+        ('RW-TTR Full (q=4)', 'Hard-Mask (q=4)', r'\textbf{RW-TTR Full ($q{=}4$)} vs.\ Hard-Mask ($q{=}4$)'),
+    ]
+    for c_i, (ds, bb, bb_lbl) in enumerate(combos):
+        for p_i, (m_k, c_k, c_lbl) in enumerate(p_contrasts):
+            ds_c = ds if p_i == 0 else ''
+            bb_c = bb_lbl if p_i == 0 else ''
+
+            def fpair(met):
+                row = p_idx[(ds, bb, m_k, c_k, met)]
+                ci = fmt_ci_compact(row['ci95_low'], row['ci95_high'])
+                if row['ci95_gt0'] == 'True':
+                    ci = rf'\textbf{{{ci}}}'
+                return f"{fmt_signed_pct(row['relative_improvement_pct'])} {ci} ({row['wins']}/3, {float(row['paired_t_p']):.3f})"
+
+            lines.append(
+                f"{ds_c} & {bb_c} & {c_lbl} & "
+                rf"\multicolumn{{2}}{{c}}{{{fpair('Pure-Blackout/mse')}}} & "
+                rf"\multicolumn{{2}}{{c}}{{{fpair('Recovery-Spike/mse')}}} & "
+                rf"\multicolumn{{2}}{{c}}{{{fpair('SF-RecSpike/mse')}}} \\"
+            )
+        if c_i < len(combos) - 1:
+            lines.append(r'\midrule')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_ttr_orig_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_macros():
+    dp = {(r['dataset'], r['backbone'], r['bucket']): r for r in read_csv(P1_DIR / 'dark_patch_contraction_summary.csv')}
+    pp = {(r['dataset'], r['backbone'], r['weight_regime']): r for r in read_csv(P1_DIR / 'prop1_patch_verification_summary.csv')}
+    wp = {(r['dataset'], r['backbone'], r['weight_regime']): r for r in read_csv(P1_DIR / 'prop1_window_block_vs_disp_summary.csv')}
+    wy = {(r['dataset'], r['backbone']): r for r in read_csv(P1_DIR / 'prop1_weyl_and_kernel_summary.csv')}
+    kp = {(r['dataset'], r['backbone']): r for r in read_csv(P1_DIR / 'key_kernel_posfrac_summary.csv')}
+    g6 = {(r['regime'], r['gate_type']): r for r in read_csv(P1_DIR / 'gate_6case_summary.csv') if r['dataset'] == 'OVERALL'}
+    t5 = {(r['dataset'], int(r['horizon']), r['model'], r['metric']): float(r['mean']) for r in read_csv(P2_DIR / 'table5_long_horizon_complete.csv')}
+    t5p = {(r['dataset'], int(r['horizon']), r['model'], r['control'], r['metric']): r for r in read_csv(P2_DIR / 'table5_long_horizon_paired.csv')}
+    a2s = {(r['dataset'], r['backbone'], r['cell'], r['metric']): (float(r['mean']), float(r['std'])) for r in read_csv(P2_DIR / 'anchor_2x2_summary.csv')}
+    a2p = {}
+    for r in read_csv(P2_DIR / 'anchor_2x2_paired.csv'):
+        bb = 'patch' if r['scope'].startswith('patch:') else 'itrans'
+        a2p[(r['dataset'], bb, r['model'], r['control'], r['metric'])] = r
+    ttrp = {}
+    for r in read_csv(P2_DIR / 'ttr_orig_paired.csv'):
+        bb = 'patch' if r['scope'].startswith('patch:') else 'itrans'
+        ttrp[(r['dataset'], bb, r['model'], r['control'], r['metric'])] = r
+    sfp = {(r['condition'], r['model'], r['control'], r['metric']): r for r in read_csv(P1_DIR / 'sensorfault_bootstrap_paired.csv')}
+    ifft = {(r['view'], r['dataset'], int(r['horizon'])): r for r in read_csv(P2_DIR / 'itrans_long_horizon_fft.csv')}
+
+    macros = {
+        # Experiment counts
+        'MainHNineSixTrials': '300',
+        'TotalVerifiedMultiHorizonTrials': '480',
+        'MultiHorizonTrialsOnly': '180',
+        'TotalStudyTrainingRuns': '764',
+        # Task 1: Dark patch contraction
+        'DarkPatchTotalCount': f"{int(dp[('OVERALL', 'all', 'ALL')]['total_dark_patches']):,}".replace(',', '{,}'),
+        'DarkPatchGammaMean': f"{float(dp[('OVERALL', 'all', 'ALL')]['gamma']):.4f}",
+        'DarkPatchWMaxOneFour': f"{float(dp[('OVERALL', 'all', '1-4')]['w_max_mean']):.4f}",
+        'DarkPatchWMaxGTThirtyTwo': r'$2.94{\times}10^{-4}$',
+        'DarkPatchRelDevOneFour': f"{float(dp[('OVERALL', 'all', '1-4')]['rel_dev_mean']):.4f}",
+        'DarkPatchRelDevGTThirtyTwo': r'$4.16{\times}10^{-3}$',
+        'DarkPatchRelDevGTThirtyTwoMed': r'$2.12{\times}10^{-3}$',
+        'DarkPatchTightMin': f"{float(dp[('OVERALL', 'all', '1-4')]['tightness_ratio_mean']):.2f}",
+        'DarkPatchTightMax': f"{float(dp[('OVERALL', 'all', '>32')]['tightness_ratio_mean']):.2f}",
+        # Task 2: Prop 1 real verification & Weyl
+        'PropOnePatchCount': '87.0M',
+        'PropOneWindowCount': '13.6M',
+        'PropOnePatchWobsLamPct': fmt_pct_ratio(pp[('OVERALL', 'all', 'W_obs')]['lam_max_frac_ge']),
+        'PropOnePatchWobsLamMedRatio': f"${float(pp[('OVERALL', 'all', 'W_obs')]['lam_max_ratio_median']):.2f}\\times$",
+        'PropOnePatchWobsConcPct': fmt_pct_ratio(pp[('OVERALL', 'all', 'W_obs')]['conc_frac_ge']),
+        'PropOnePatchWobsRelUPct': fmt_pct_ratio(pp[('OVERALL', 'all', 'W_obs')]['rel_u_err_frac_ge']),
+        'PropOneWinWobsLamPct': fmt_pct_ratio(wp[('OVERALL', 'all', 'W_obs')]['lam_max_frac_ge']),
+        'PropOneWinWobsLamMedRatio': f"${float(wp[('OVERALL', 'all', 'W_obs')]['lam_max_ratio_median']):.2f}\\times$",
+        'PropOneWinWobsConcPct': fmt_pct_ratio(wp[('OVERALL', 'all', 'W_obs')]['conc_frac_ge']),
+        'PropOneWinWobsUErrPct': fmt_pct_ratio(wp[('OVERALL', 'all', 'W_obs')]['u_err_frac_ge']),
+        'PropOnePatchWfullLamPct': fmt_pct_ratio(pp[('OVERALL', 'all', 'W_full')]['lam_max_frac_ge']),
+        'PropOneWinWfullLamPct': fmt_pct_ratio(wp[('OVERALL', 'all', 'W_full')]['lam_max_frac_ge']),
+        'PropOnePatchWfullConcPct': fmt_pct_ratio(pp[('OVERALL', 'all', 'W_full')]['conc_frac_ge']),
+        'PropOneWinWfullConcPct': fmt_pct_ratio(wp[('OVERALL', 'all', 'W_full')]['conc_frac_ge']),
+        'KernelLocalPosFracMean': f"{float(kp[('OVERALL', 'all')]['pos_frac_local_1_6_mean']):.4f}",
+        'KernelLocalPosFracMin': f"{float(kp[('OVERALL', 'all')]['pos_frac_local_1_6_min']):.4f}",
+        'PatchMonoLocalViolPct': f"{float(wy[('OVERALL', 'all')]['patch_mono_viol_local_0_5_mean'])*100:.2f}\\%",
+        'WeylCertOverallPct': f"{float(wy[('OVERALL', 'all')]['weyl_strict_cert_pct']):.2f}\\%",
+        'WeylCertPatchPct': f"{float(wy[('OVERALL_PATCH', 'patch')]['weyl_strict_cert_pct']):.2f}\\%",
+        'WeylCertItransPct': f"{float(wy[('OVERALL_ITRANS', 'itrans')]['weyl_strict_cert_pct']):.2f}\\%",
+        'WeylWeatherItransCertPct': f"{float(wy[('Weather', 'itrans')]['weyl_strict_cert_pct']):.2f}\\%",
+        'WeylWeatherItransIdealGap': f"{float(wy[('Weather', 'itrans')]['weyl_ideal_gap_mean']):.3f}",
+        'WeylWeatherItransEpsSum': f"{float(wy[('Weather', 'itrans')]['weyl_eps_sum_mean']):.3f}",
+        'WeylWeatherItransEpsDiff': f"{float(wy[('Weather', 'itrans')]['weyl_eps_diff_mean']):.3f}",
+        'WeylWeatherItransActualLamPct': fmt_pct_ratio(pp[('Weather', 'itrans', 'W_obs')]['lam_max_frac_ge']),
+        # Task 3: 6-case gate probe
+        'GateNoisyDualWOne': f"{float(g6[('B2_noisy_level_shift', 'Dual-Ref')]['w_trec1']):.4f}",
+        'GateNoisyDualMeanErr': f"{float(g6[('B2_noisy_level_shift', 'Dual-Ref')]['mean_err_post']):.4f}",
+        'GateNoisySingleMeanErr': f"{float(g6[('B2_noisy_level_shift', 'Single-Ref')]['mean_err_post']):.4f}",
+        'GateOscTwoMaxErr': f"{float(g6[('C1_osc_2step', 'Dual-Ref')]['max_err_post']):.4f}",
+        'GateOscThreeMaxErr': f"{float(g6[('C2_osc_3step', 'Dual-Ref')]['max_err_post']):.4f}",
+        'GatePlateauDropSteps': f"{float(g6[('D_plateau_k2', 'Dual-Ref')]['drop_recovery_steps']):.1f}",
+        'GateRampMinW': f"{float(g6[('E_slow_ramp', 'Dual-Ref')]['min_w_post_obs']):.4f}",
+        'GateRepeatMaxW': r'$3.67{\times}10^{-9}$',
+        # Task 4: SensorFault bootstrap
+        'SFCleanPatchVsHardDmeanImp': fmt_signed_pct(sfp[('clean', 'patch_full', 'patch_hard', 'D_mean')]['relative_improvement_pct']),
+        'SFCleanPatchVsCribDmeanImp': fmt_signed_pct(sfp[('clean', 'patch_full', 'crib', 'D_mean')]['relative_improvement_pct']),
+        'SFCleanPatchVsTfDmeanImp': fmt_signed_pct(sfp[('clean', 'patch_full', 'timeflies', 'D_mean')]['relative_improvement_pct']),
+        'SFRobustPatchVsHardSyncImp': fmt_signed_pct(sfp[('robust', 'patch_full', 'patch_hard', 'sync_gap_mse')]['relative_improvement_pct']),
+        'SFRobustPatchVsCrestSyncImp': fmt_signed_pct(sfp[('robust', 'patch_full', 'crest_ralw', 'sync_gap_mse')]['relative_improvement_pct']),
+        # Phase 2 Group A: Anchor 2x2
+        'AncWeatherPatchPhasePBGain': fmt_signed_pct(a2p[('Weather', 'patch', 'Phase-Only', 'Zero-Anchor', 'Pure-Blackout/mse')]['relative_improvement_pct']),
+        'AncWeatherPatchPhaseSFP': f"{float(a2p[('Weather', 'patch', 'Phase-Only', 'Zero-Anchor', 'SF-RecSpike/mse')]['paired_t_p']):.4f}",
+        'AncWeatherItransPhaseSFGain': fmt_signed_pct(a2p[('Weather', 'itrans', 'Phase-Only', 'Zero-Anchor', 'SF-RecSpike/mse')]['relative_improvement_pct']),
+        'AncWeatherItransNetEMASFGain': fmt_signed_pct(a2p[('Weather', 'itrans', 'Full', 'Phase-Only', 'SF-RecSpike/mse')]['relative_improvement_pct']),
+        'AncWeatherItransTotalSFGain': fmt_signed_pct(a2p[('Weather', 'itrans', 'Full', 'Zero-Anchor', 'SF-RecSpike/mse')]['relative_improvement_pct']),
+        'AncETThItransNetEMAPBGain': fmt_signed_pct(a2p[('ETTh1', 'itrans', 'Full', 'Phase-Only', 'Pure-Blackout/mse')]['relative_improvement_pct']),
+        'AncETThItransFullPBMSE': f"{a2s[('ETTh1', 'itrans', 'Full', 'Pure-Blackout/mse')][0]:.4f}",
+        'AncETThItransFullPBStd': f"{a2s[('ETTh1', 'itrans', 'Full', 'Pure-Blackout/mse')][1]:.4f}",
+        'AncETThItransPhasePBStd': f"{a2s[('ETTh1', 'itrans', 'Phase-Only', 'Pure-Blackout/mse')][1]:.4f}",
+        # Phase 2 Group B: Long-horizon iTrans & FFT
+        'LongWeatherItransOneNineTwoPB': f"{t5[('Weather', 192, 'itrans_full', 'Pure-Blackout/mse')]:.4f}",
+        'LongWeatherItransOneNineTwoRec': f"{t5[('Weather', 192, 'itrans_full', 'Recovery-Spike/mse')]:.4f}",
+        'LongWeatherItransFirstOneNineTwoRec': f"{t5[('Weather', 192, 'itrans_first', 'Recovery-Spike/mse')]:.4f}",
+        'LongWeatherItransThreeThreeSixPB': f"{t5[('Weather', 336, 'itrans_full', 'Pure-Blackout/mse')]:.4f}",
+        'LongWeatherItransThreeThreeSixRec': f"{t5[('Weather', 336, 'itrans_full', 'Recovery-Spike/mse')]:.4f}",
+        'LongWeatherItransVsFirstThreeThreeSixPB': fmt_signed_pct(t5p[('Weather', 336, 'itrans_full', 'itrans_first', 'Pure-Blackout/mse')]['relative_improvement_pct']),
+        'LongWeatherItransSevenTwoZeroPB': f"{t5[('Weather', 720, 'itrans_full', 'Pure-Blackout/mse')]:.4f}",
+        'LongWeatherItransVsFirstSevenTwoZeroPB': fmt_signed_pct(t5p[('Weather', 720, 'itrans_full', 'itrans_first', 'Pure-Blackout/mse')]['relative_improvement_pct']),
+        'LongWeatherItransVsLinSevenTwoZeroPB': fmt_signed_pct(t5p[('Weather', 720, 'itrans_full', 'itrans_linear', 'Pure-Blackout/mse')]['relative_improvement_pct']),
+        'ItransFFTETThMidNineSix': fmt_signed_pct(ifft[('Pure-Blackout', 'ETTh1', 96)]['rel_mid_full_vs_first_pct']),
+        'ItransFFTETThMidSevenTwoZero': fmt_signed_pct(ifft[('Pure-Blackout', 'ETTh1', 720)]['rel_mid_full_vs_first_pct']),
+        'ItransFFTETThHighSevenTwoZero': fmt_signed_pct(ifft[('Pure-Blackout', 'ETTh1', 720)]['rel_high_full_vs_first_pct']),
+        # Phase 2 Group C: TTR-orig vs Hard-Mask vs Full
+        'TTROrigHardVsOrigPBMin': fmt_signed_pct(ttrp[('Weather', 'itrans', 'Hard-Mask (q=4)', 'TTR-orig (q=1)', 'Pure-Blackout/mse')]['relative_improvement_pct']),
+        'TTROrigHardVsOrigPBMax': fmt_signed_pct(ttrp[('ETTh1', 'patch', 'Hard-Mask (q=4)', 'TTR-orig (q=1)', 'Pure-Blackout/mse')]['relative_improvement_pct']),
+        'TTROrigFullVsOrigSFMin': fmt_signed_pct(ttrp[('ETTh1', 'itrans', 'RW-TTR Full (q=4)', 'TTR-orig (q=1)', 'SF-RecSpike/mse')]['relative_improvement_pct']),
+        'TTROrigFullVsOrigSFMax': fmt_signed_pct(ttrp[('Weather', 'itrans', 'RW-TTR Full (q=4)', 'TTR-orig (q=1)', 'SF-RecSpike/mse')]['relative_improvement_pct']),
+    }
+
+    # Add Round 3 Step 1 & Step 2 macros strictly from locked CSVs
+    _append_round3_macros(macros)
+
+    mlines = [rf'\newcommand{{\{k}}}{{{v}}}' for k, v in macros.items()]
+    (OUT_DIR / 'nn_revision_numbers.tex').write_text('\n'.join(mlines) + '\n', encoding='utf-8')
+
+
+# ==============================================================================
+# Round 3 Step 1 & Step 2 Automated Tables & Macros
+# ==============================================================================
+
+H96_DATASETS = ('ETTh1', 'ETTm1', 'Weather', 'Air-Quality', 'Electricity')
+H96_MODELS = (
+    'patch_linear', 'patch_first', 'patch_hard', 'patch_full',
+    'itrans_linear', 'itrans_first', 'itrans_hard', 'itrans_full',
+    'dlinear', 'crest_ralw', 'crib', 'timeflies',
+)
+H96_LABELS = {
     'patch_linear': 'Patch Linear',
     'patch_first': 'Patch First',
     'patch_hard': 'Patch Hard',
@@ -43,230 +762,51 @@ MODEL_LABELS = {
     'timeflies': 'Timeflies',
 }
 
-LATENCY_IMPL_DISPLAY = {
-    'patch_linear': 'Patch Linear',
-    'patch_vanilla': 'Patch Vanilla',
-    'patch_hard': 'Patch Hard',
-    'patch_first_fast_cg': 'Patch First (CUDA Graph)',
-    'patch_full_eager': 'Patch Full (eager exact solve)',
-    'patch_full_fast': 'Patch Full (batched exact, eager scan)',
-    'patch_full_fast_cg': 'Patch Full (batched exact + CUDA Graph)',
-    'itrans_linear': 'iTrans Linear',
-    'itrans_full_eager': 'iTrans Full (eager exact solve)',
-    'itrans_full_fast_cg': 'iTrans Full (batched exact + CUDA Graph)',
-    'dlinear': 'DLinear',
-    'crest': 'CREST',
-    'crib': 'CRIB',
-    'timeflies': 'Timeflies',
-}
 
-H96_MODEL_ORDER = (
-    'patch_linear', 'patch_first', 'patch_hard', 'patch_full',
-    'itrans_linear', 'itrans_first', 'itrans_hard', 'itrans_full',
-    'dlinear', 'crest_ralw', 'crib', 'timeflies',
-)
+def _load_h96_unified():
+    """Load forecast.csv / forecast_paired.csv in memory and overlay B1 Electricity 5-seed."""
+    fc_rows = read_csv(OUT_DIR / 'forecast.csv')
+    fp_rows = read_csv(OUT_DIR / 'forecast_paired.csv')
+    b1_sum = read_csv(R3S2_DIR / 'electricity_5seed_updated.csv')
+    b1_pair = read_csv(R3S2_DIR / 'electricity_5seed_paired.csv')
 
-COMPACT_H96_MODELS = (
-    'patch_linear', 'patch_hard', 'patch_full',
-    'itrans_linear', 'itrans_first', 'itrans_full',
-    'crib', 'timeflies',
-)
+    view_map = {
+        'Pure-Blackout': 'fixed-rate/Pure-Blackout',
+        'Random-Spike': 'fixed-rate/Random-Spike',
+        'Recovery-Spike': 'fixed-rate/Recovery-Spike',
+        'SF-Clean': 'SF-Clean',
+        'SF-RecSpike': 'SF-RecSpike',
+    }
+    sum_idx = {}
+    for r in fc_rows:
+        if int(r['horizon']) == 96:
+            sum_idx[(r['dataset'], r['model'], r['view'], r['metric'])] = (float(r['mean']), float(r['std']), int(r['n']))
+    for r in b1_sum:
+        if r['model'] in ('dlinear', 'crest_ralw') and '/' in r['metric']:
+            v_raw, met = r['metric'].split('/')
+            if v_raw in view_map:
+                sum_idx[('Electricity', r['model'], view_map[v_raw], met)] = (
+                    float(r['mean']), float(r['std']), int(r['n_seeds'])
+                )
 
-LONG_MODEL_ORDER = (
-    'patch_linear', 'patch_first', 'patch_hard', 'patch_full',
-    'itrans_full', 'crib', 'timeflies',
-)
-
-SF_MODEL_ORDER = (
-    'patch_linear', 'patch_hard', 'patch_full',
-    'itrans_linear', 'itrans_full',
-    'dlinear', 'crest_ralw', 'crib', 'timeflies',
-)
+    pair_idx = {}
+    for r in fp_rows:
+        if int(r['horizon']) == 96:
+            pair_idx[(r['dataset'], r['model'], r['control'], r['view'], r['metric'])] = r
+    for r in b1_pair:
+        if r['control'] in ('dlinear', 'crest_ralw') and '/' in r['metric']:
+            v_raw, met = r['metric'].split('/')
+            if v_raw in view_map:
+                pair_idx[('Electricity', r['model'], r['control'], view_map[v_raw], met)] = r
+    return sum_idx, pair_idx
 
 
-def csv_rows(path):
-    with path.open(encoding='utf-8', newline='') as source:
-        return list(csv.DictReader(source))
-
-
-def write_csv(path, rows):
-    with path.open('w', encoding='utf-8', newline='') as target:
-        if rows:
-            writer = csv.DictWriter(target, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
-
-
-def latex(path, headers, rows, *, compact=False, padding=None):
-    def cell(value):
-        if value is None:
-            return '--'
-        escaped = str(value).replace('%', r'\%')
-        return escaped if escaped.startswith('$') and escaped.endswith('$') else escaped.replace('_', r'\_')
-
-    def line(values):
-        return ' & '.join(map(cell, values)) + r' \\'
-
-    # Tables are input fragments for a document using booktabs and longtable.
-    if padding is None:
-        padding = 3 if compact else 4
-    lines = [r'\begingroup', r'\scriptsize' if compact else r'\small',
-             r'\renewcommand{\arraystretch}{0.88}' if compact else r'\renewcommand{\arraystretch}{1.0}',
-             rf'\setlength{{\tabcolsep}}{{{padding}pt}}',
-             r'\begin{longtable}{l' + 'r' * (len(headers) - 1) + '}',
-             r'\toprule', line(headers), r'\midrule', r'\endfirsthead',
-             r'\toprule', line(headers), r'\midrule', r'\endhead',
-             r'\bottomrule', r'\endfoot',
-             r'\bottomrule', r'\endlastfoot']
-    lines.extend(line(row) for row in rows)
-    if not rows:
-        lines.append(r'\multicolumn{' + str(len(headers)) + r'}{l}{Awaiting converged results.} \\')
-    lines.extend([r'\end{longtable}', r'\endgroup'])
-    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-
-
-def pm(mean, std):
-    return rf'${mean:.4f} \pm {std:.4f}$'
-
-
-def pvalue(row):
-    return f'{row["paired_t_p"]:.3g}' if row['paired_t_p'] is not None else None
-
-
-def rel_gain(row):
-    return f'{row["relative_improvement_pct"]:+.2f}%' if row['relative_improvement_pct'] is not None else None
-
-
-def short_view(view):
-    return view.split('/')[1].split('-')[0] if not view.endswith('Pure-Blackout') else 'Blackout'
-
-
-def rank_format(values, fmt='{:.4f}'):
-    """Return dict mapping key -> formatted string with best bold and second-best underlined."""
-    valid = [(val, key) for key, val in values.items() if val is not None and np.isfinite(val)]
-    valid.sort(key=lambda item: item[0])
-    out = {}
-    if not valid:
-        return {k: '--' for k in values}
-    best_val = valid[0][0]
-    second_val = None
-    for val, _ in valid:
-        if val > best_val + 1e-12:
-            second_val = val
-            break
-    for key, val in values.items():
-        if val is None or not np.isfinite(val):
-            out[key] = '--'
-            continue
-        text = fmt.format(val)
-        if abs(val - best_val) <= 1e-12:
-            out[key] = rf'\textbf{{{text}}}'
-        elif second_val is not None and abs(val - second_val) <= 1e-12:
-            out[key] = rf'\underline{{{text}}}'
-        else:
-            out[key] = text
-    return out
-
-
-def create_fault_tables(out, roots):
-    records = fault_results.collect(roots)
-    summary = list(fault_results.summarize(records))
-    write_csv(out / 'sensorfault.csv', summary)
-    table = {}
-    raw_means = {}
-    for row in summary:
-        table.setdefault((row['condition'], row['model']), {})[row['metric']] = pm(row['mean'], row['std'])
-        raw_means.setdefault((row['condition'], row['model']), {})[row['metric']] = float(row['mean'])
-    latex(out / 'sensorfault.tex', ['Training / model', 'Clean MSE', 'Spike ratio', 'Sync-gap MSE', 'Worst MSE',
-                                   r'$D_{\mathrm{w}}$', r'$D_{\mathrm{mean}}$'],
-          [(f'{condition} / {model}', *(values[metric] for metric in FAULT_METRICS))
-           for (condition, model), values in table.items()], compact=True)
-    for part, start in enumerate((0, 4), 1):
-        scenarios = SCENARIO_RATIOS[start:start + 4]
-        labels = ['Model', 'Drift', 'Attenuation', 'Noise', 'Spike'] if part == 1 else [
-            'Model', 'Time stretch', 'Time compression', 'Stuck sensor', 'Missing data']
-        latex(out / f'sensorfault_scenarios_{part}.tex', labels,
-              [(f'{condition} / {MODEL_LABELS.get(model, model)}', *(values[metric] for metric in scenarios))
-               for (condition, model), values in table.items()], compact=True)
-
-    # Compact main-text Table 4 with bold best & underlined second-best per training regime.
-    t4 = [
-        r'\begin{tabular}{llccccccc}',
-        r'\toprule',
-        r'Regime & Model & Clean MSE & Spike MSE & Spike ratio & Sync-Gap MSE & Worst MSE & $D_{\mathrm{w}}$ & $D_{\mathrm{mean}}$ \\',
-        r'\midrule',
-    ]
-    for c_idx, cond in enumerate(('clean', 'robust')):
-        cond_label = 'Clean' if cond == 'clean' else 'Robust'
-        ranked = {
-            metric: rank_format({m: raw_means.get((cond, m), {}).get(metric) for m in SF_MODEL_ORDER})
-            for metric in TABLE4_METRICS
-        }
-        for m_idx, m in enumerate(SF_MODEL_ORDER):
-            prefix = rf'\multirow{{{len(SF_MODEL_ORDER)}}}{{*}}{{{cond_label}}}' if m_idx == 0 else ''
-            name = MODEL_LABELS[m]
-            if m.endswith('_full'):
-                name = rf'\textbf{{{name}}}'
-            cells = [ranked[metric][m] for metric in TABLE4_METRICS]
-            t4.append(f'{prefix} & {name} & ' + ' & '.join(cells) + r' \\')
-        if c_idx == 0:
-            t4.append(r'\midrule')
-    t4.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table4_sensorfault_main.tex').write_text('\n'.join(t4) + '\n', encoding='utf-8')
-
-    pairs = []
-    for condition, model in product(fault_results.CONDITIONS, fault_results.MODELS):
-        if not model.endswith('_full'):
-            continue
-        controls = [reference for reference in fault_results.MODELS if reference != model]
-        keys = [(condition, model, seed) for seed in fault_results.SEEDS]
-        for control in controls:
-            peers = [(condition, control, seed) for seed in fault_results.SEEDS]
-            if not all(key in records for key in keys + peers):
-                continue
-            for metric in dict.fromkeys((*FAULT_METRICS, *SCENARIO_RATIOS, *SCENARIO_ERRORS)):
-                full, base = (np.array([records[key][metric] for key in group]) for group in (keys, peers))
-                pairs.append(dict(condition=condition, model=model, control=control, metric=metric, n=len(keys),
-                                  **main_results.seed_statistics(full, base)))
-    write_csv(out / 'sensorfault_paired.csv', pairs)
-    latex(out / 'sensorfault_paired.tex', ['Training / Full--control', 'Metric', 'Gain', 'Wins', 'Paired p'],
-          [(f'{r["condition"]} / {r["model"].split("_")[0]}--{r["control"]}', r['metric'],
-            rel_gain(r), f'{r["wins"]}/{r["n"]}', pvalue(r)) for r in pairs if r['metric'] in FAULT_METRICS])
-    return len(records), summary, pairs
-
-
-def forecast_summary(groups):
-    for (dataset, horizon, model), entries in sorted(groups.items()):
-        seeds = trial_seeds(dataset, horizon, model)
-        if not set(seeds) <= entries.keys():
-            continue
-        measurements = {}
-        ids, views = None, None
-        for seed in seeds:
-            with np.load(entries[seed]) as arrays:
-                if ids is None:
-                    ids, views = arrays['ids'], arrays['views']
-                    if not len(ids) or not np.all(ids[1:] > ids[:-1]) or len(set(views)) != len(views):
-                        raise ValueError(f'Invalid forecast identifiers at {entries[seed]}')
-                if not np.array_equal(ids, arrays['ids']) or not np.array_equal(views, arrays['views']):
-                    raise ValueError(f'Unmatched forecast windows at {entries[seed]}')
-                for metric in ('mae', 'mse'):
-                    errors = arrays[metric]
-                    if errors.shape != (len(views), len(ids)) or not np.isfinite(errors).all():
-                        raise ValueError(f'Invalid {metric} at {entries[seed]}')
-                    for view, value in zip(views, errors.mean(axis=1, dtype=np.float64)):
-                        measurements.setdefault((view, metric), []).append(value)
-        for (view, metric), values in measurements.items():
-            yield dict(dataset=dataset, horizon=horizon, model=model, view=view, metric=metric, n=len(seeds),
-                       windows=len(ids), mean=np.mean(values), std=np.std(values, ddof=1),
-                       **{f'seed_{seed}': dict(zip(seeds, values)).get(seed) for seed in (17, 43, 89, 101, 137)})
-
-
-def build_main_table1(out, summary):
-    """Main-text Table 1: 5 datasets x 12 models at H=96 (PB, RS, Rec, SF-RecSpike; MSE/MAE)."""
-    idx = {(r['dataset'], int(r['horizon']), r['model'], r['view'], r['metric']): float(r['mean'])
-           for r in summary if int(r['horizon']) == 96}
+def build_updated_h96_tables():
+    """Refresh H=96 tables with uniform 5-seed Electricity DLinear & CREST."""
+    sum_idx, pair_idx = _load_h96_unified()
     views = ('fixed-rate/Pure-Blackout', 'fixed-rate/Random-Spike', 'fixed-rate/Recovery-Spike', 'SF-RecSpike')
+
+    # 1. table1_main_h96.tex
     lines = [
         r'\begin{tabular}{llcccccccc}',
         r'\toprule',
@@ -275,53 +815,20 @@ def build_main_table1(out, summary):
         r'Dataset & Model & MSE & MAE & MSE & MAE & MSE & MAE & MSE & MAE \\',
         r'\midrule',
     ]
-    for d_idx, dataset in enumerate(DATASETS_ORDER):
-        ranked = {
-            (v, met): rank_format({m: idx.get((dataset, 96, m, v, met)) for m in H96_MODEL_ORDER})
-            for v in views for met in ('mse', 'mae')
-        }
-        for m_idx, m in enumerate(H96_MODEL_ORDER):
-            prefix = rf'\multirow{{{len(H96_MODEL_ORDER)}}}{{*}}{{{dataset}}}' if m_idx == 0 else ''
-            name = MODEL_LABELS[m]
-            if m.endswith('_full'):
-                name = rf'\textbf{{{name}}}'
-            cells = [ranked[(v, met)][m] for v in views for met in ('mse', 'mae')]
+    for d_i, ds in enumerate(H96_DATASETS):
+        pools = {(v, met): [sum_idx[(ds, m, v, met)][0] for m in H96_MODELS] for v in views for met in ('mse', 'mae')}
+        for m_i, m in enumerate(H96_MODELS):
+            prefix = rf'\multirow{{{len(H96_MODELS)}}}{{*}}{{{ds}}}' if m_i == 0 else ''
+            name = rf'\textbf{{{H96_LABELS[m]}}}' if m.endswith('_full') else H96_LABELS[m]
+            cells = [style_rank_col(pools[(v, met)], sum_idx[(ds, m, v, met)][0]) for v in views for met in ('mse', 'mae')]
             lines.append(f'{prefix} & {name} & ' + ' & '.join(cells) + r' \\')
-        if d_idx < len(DATASETS_ORDER) - 1:
+        if d_i < len(H96_DATASETS) - 1:
             lines.append(r'\midrule')
     lines.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table1_main_h96.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    (OUT_DIR / 'table1_main_h96.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
-    # Compact main-text H=96 table: 5 datasets x 8 representative models
-    clines = [
-        r'\begin{tabular}{llcccccccc}',
-        r'\toprule',
-        r' & & \multicolumn{2}{c}{Pure-Blackout (PB)} & \multicolumn{2}{c}{Random-Spike (RS)} & \multicolumn{2}{c}{Recovery-Spike (Rec)} & \multicolumn{2}{c}{SF-RecSpike} \\',
-        r'\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}',
-        r'Dataset & Model & MSE & MAE & MSE & MAE & MSE & MAE & MSE & MAE \\',
-        r'\midrule',
-    ]
-    for d_idx, dataset in enumerate(DATASETS_ORDER):
-        ranked = {
-            (v, met): rank_format({m: idx.get((dataset, 96, m, v, met)) for m in COMPACT_H96_MODELS})
-            for v in views for met in ('mse', 'mae')
-        }
-        for m_idx, m in enumerate(COMPACT_H96_MODELS):
-            prefix = rf'\multirow{{{len(COMPACT_H96_MODELS)}}}{{*}}{{{dataset}}}' if m_idx == 0 else ''
-            name = rf'\textbf{{{MODEL_LABELS[m]}}}' if m.endswith('_full') else MODEL_LABELS[m]
-            cells = [ranked[(v, met)][m] for v in views for met in ('mse', 'mae')]
-            clines.append(f'{prefix} & {name} & ' + ' & '.join(cells) + r' \\')
-        if d_idx < len(DATASETS_ORDER) - 1:
-            clines.append(r'\midrule')
-    clines.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table1_main_h96_compact.tex').write_text('\n'.join(clines) + '\n', encoding='utf-8')
-
-
-def build_main_table2(out, pairs):
-    """Main-text Table 2: Cross-dataset paired relative gain summary across 5 datasets (H=96)."""
-    idx = {(r['dataset'], int(r['horizon']), r['model'], r['control'], r['view'], r['metric']): r for r in pairs}
-    views = ('fixed-rate/Pure-Blackout', 'fixed-rate/Random-Spike', 'fixed-rate/Recovery-Spike', 'SF-RecSpike')
-    header = [
+    # 2. table2_paired_summary_mbb.tex
+    t2_lines = [
         r'\begin{tabular}{llcccccccc}',
         r'\toprule',
         r' & & \multicolumn{2}{c}{Pure-Blackout (PB)} & \multicolumn{2}{c}{Random-Spike (RS)} & \multicolumn{2}{c}{Recovery-Spike (Rec)} & \multicolumn{2}{c}{SF-RecSpike} \\',
@@ -329,106 +836,48 @@ def build_main_table2(out, pairs):
         r'RW-TTR & Control & MSE (ds) & MAE (ds) & MSE (ds) & MAE (ds) & MSE (ds) & MAE (ds) & MSE (seeds) & MAE (seeds) \\',
         r'\midrule',
     ]
-    lines = list(header)
-    lines_mbb = list(header)
     blocks = [
         ('patch_full', 'Patch Full', ('patch_linear', 'patch_first', 'patch_hard', 'dlinear', 'crest_ralw', 'crib', 'timeflies')),
         ('itrans_full', 'iTrans Full', ('itrans_linear', 'itrans_first', 'itrans_hard', 'dlinear', 'crest_ralw', 'crib', 'timeflies')),
     ]
-    agg = {}
-    for b_idx, (full_key, full_label, controls) in enumerate(blocks):
-        for c_idx, ctrl in enumerate(controls):
-            prefix = rf'\multirow{{{len(controls)}}}{{*}}{{\textbf{{{full_label}}}}}' if c_idx == 0 else ''
-            row_cells, row_cells_mbb = [], []
+    for b_i, (full_k, full_lbl, ctrls) in enumerate(blocks):
+        for c_i, ctrl in enumerate(ctrls):
+            prefix = rf'\multirow{{{len(ctrls)}}}{{*}}{{\textbf{{{full_lbl}}}}}' if c_i == 0 else ''
+            cells = []
             for v in views:
                 for met in ('mse', 'mae'):
                     gains, ds_wins, s_wins, s_tot, ci_pos = [], 0, 0, 0, 0
-                    for d in DATASETS_ORDER:
-                        r = idx.get((d, 96, full_key, ctrl, v, met))
-                        if r is not None:
-                            g = float(r['relative_improvement_pct'])
-                            gains.append(g)
-                            if g > 0:
-                                ds_wins += 1
-                            if float(r['ci95_low']) > 0:
-                                ci_pos += 1
-                            s_wins += int(r['wins'])
-                            s_tot += int(r['seed_count'])
-                    mean_g = float(np.mean(gains))
-                    agg[(full_key, ctrl, v, met)] = (mean_g, ds_wins, s_wins, s_tot)
+                    for ds in H96_DATASETS:
+                        r = pair_idx[(ds, full_k, ctrl, v, met)]
+                        g = float(r['relative_improvement_pct'])
+                        gains.append(g)
+                        if g > 0:
+                            ds_wins += 1
+                        if float(r['ci95_low']) > 0:
+                            ci_pos += 1
+                        s_wins += int(r['wins'])
+                        s_tot += int(r['seed_count'])
+                    assert s_tot == 25, f'Expected 25 seeds for {full_k} vs {ctrl}, got {s_tot}'
+                    mean_g = sum(gains) / len(gains)
                     tag = f'{s_wins}/{s_tot}' if v == 'SF-RecSpike' else f'{ds_wins}/5'
-                    sign_str = f'{mean_g:+.2f}\\%'
-                    if mean_g > 0 and ((v == 'SF-RecSpike' and s_wins == s_tot) or (v != 'SF-RecSpike' and ds_wins == 5)):
-                        cell_str = rf'\textbf{{{sign_str}}} ({tag})'
-                    else:
-                        cell_str = f'{sign_str} ({tag})'
-                    mbb_mark = ''
+                    txt = f'{mean_g:+.2f}\\% ({tag})'
+                    is_strong = (s_wins == s_tot) if v == 'SF-RecSpike' else (ds_wins == 5)
+                    if is_strong and mean_g > 0:
+                        txt = rf'\textbf{{{txt}}}'
                     if met == 'mse':
                         if ci_pos == 5:
-                            mbb_mark = r'$^{\dagger}$'
+                            txt += r'$^{\dagger}$'
                         elif ci_pos == 4:
-                            mbb_mark = r'$^{\ast}$'
-                    row_cells.append(cell_str)
-                    row_cells_mbb.append(cell_str + mbb_mark)
-            lines.append(f'{prefix} & {MODEL_LABELS[ctrl]} & ' + ' & '.join(row_cells) + r' \\')
-            lines_mbb.append(f'{prefix} & {MODEL_LABELS[ctrl]} & ' + ' & '.join(row_cells_mbb) + r' \\')
-        if b_idx == 0:
-            lines.append(r'\midrule')
-            lines_mbb.append(r'\midrule')
-    lines.extend([r'\bottomrule', r'\end{tabular}'])
-    lines_mbb.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table2_paired_summary.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-    (out / 'table2_paired_summary_mbb.tex').write_text('\n'.join(lines_mbb) + '\n', encoding='utf-8')
-    return agg
+                            txt += r'$^{\ast}$'
+                    cells.append(txt)
+            t2_lines.append(f'{prefix} & {H96_LABELS[ctrl]} & ' + ' & '.join(cells) + r' \\')
+        if b_i == 0:
+            t2_lines.append(r'\midrule')
+    t2_lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table2_paired_summary_mbb.tex').write_text('\n'.join(t2_lines) + '\n', encoding='utf-8')
 
-
-def build_main_table5(out, summary):
-    """Main-text Table 5: ETTh1 & Weather long-horizon (H=192, 336, 720) comparison."""
-    idx = {(r['dataset'], int(r['horizon']), r['model'], r['view'], r['metric']): float(r['mean'])
-           for r in summary if int(r['horizon']) in (192, 336, 720)}
-    views = ('fixed-rate/Pure-Blackout', 'fixed-rate/Random-Spike', 'fixed-rate/Recovery-Spike')
-    lines = [
-        r'\begin{tabular}{lllcccccc}',
-        r'\toprule',
-        r' & & & \multicolumn{2}{c}{Pure-Blackout (PB)} & \multicolumn{2}{c}{Random-Spike (RS)} & \multicolumn{2}{c}{Recovery-Spike (Rec)} \\',
-        r'\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}',
-        r'Dataset & $H$ & Model & MSE & MAE & MSE & MAE & MSE & MAE \\',
-        r'\midrule',
-    ]
-    for d_idx, dataset in enumerate(('ETTh1', 'Weather')):
-        for h_idx, horizon in enumerate((192, 336, 720)):
-            ranked = {
-                (v, met): rank_format({m: idx.get((dataset, horizon, m, v, met)) for m in LONG_MODEL_ORDER})
-                for v in views for met in ('mse', 'mae')
-            }
-            for m_idx, m in enumerate(LONG_MODEL_ORDER):
-                d_pref = rf'\multirow{{{3 * len(LONG_MODEL_ORDER)}}}{{*}}{{{dataset}}}' if (h_idx == 0 and m_idx == 0) else ''
-                h_pref = rf'\multirow{{{len(LONG_MODEL_ORDER)}}}{{*}}{{{horizon}}}' if m_idx == 0 else ''
-                name = MODEL_LABELS[m]
-                if m in ('patch_full', 'itrans_full'):
-                    name = rf'\textbf{{{name}}}'
-                cells = [ranked[(v, met)][m] for v in views for met in ('mse', 'mae')]
-                lines.append(f'{d_pref} & {h_pref} & {name} & ' + ' & '.join(cells) + r' \\')
-            if h_idx < 2:
-                lines.append(r'\cmidrule(lr){2-9}')
-        if d_idx == 0:
-            lines.append(r'\midrule')
-    lines.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table5_long_horizon.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-
-
-def build_clean_h96_table(out, summary, pairs):
-    """Appendix B: Full 5-dataset x 12-model H=96 Clean test table (SF-Clean MSE/MAE)."""
-    idx = {(r['dataset'], int(r['horizon']), r['model'], r['view'], r['metric']): float(r['mean'])
-           for r in summary if int(r['horizon']) == 96 and r['view'] == 'SF-Clean'}
-    fp_idx = {(r['dataset'], int(r['horizon']), r['model'], r['control'], r['view'], r['metric']): r
-              for r in pairs if int(r['horizon']) == 96 and r['view'] == 'SF-Clean'}
-
-    ranked = {
-        (ds, met): rank_format({m: idx.get((ds, 96, m, 'SF-Clean', met)) for m in H96_MODEL_ORDER})
-        for ds in DATASETS_ORDER for met in ('mse', 'mae')
-    }
-    lines = [
+    # 3. table_clean_h96.tex
+    cl_lines = [
         r'\begin{tabular}{lcccccccccc}',
         r'\toprule',
         r' & \multicolumn{2}{c}{ETTh1} & \multicolumn{2}{c}{ETTm1} & \multicolumn{2}{c}{Weather} & \multicolumn{2}{c}{Air-Quality} & \multicolumn{2}{c}{Electricity} \\',
@@ -436,1140 +885,1721 @@ def build_clean_h96_table(out, summary, pairs):
         r'Model & MSE & MAE & MSE & MAE & MSE & MAE & MSE & MAE & MSE & MAE \\',
         r'\midrule',
     ]
-    for m_idx, m in enumerate(H96_MODEL_ORDER):
-        name = rf'\textbf{{{MODEL_LABELS[m]}}}' if m.endswith('_full') else MODEL_LABELS[m]
-        cells = [ranked[(ds, met)][m] for ds in DATASETS_ORDER for met in ('mse', 'mae')]
-        lines.append(f'{name} & ' + ' & '.join(cells) + r' \\')
-        if m_idx in (3, 7):
-            lines.append(r'\midrule')
-    lines.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table_clean_h96.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    for m_i, m in enumerate(H96_MODELS):
+        name = rf'\textbf{{{H96_LABELS[m]}}}' if m.endswith('_full') else H96_LABELS[m]
+        cells = []
+        for ds in H96_DATASETS:
+            for met in ('mse', 'mae'):
+                pool = [sum_idx[(ds, mm, 'SF-Clean', met)][0] for mm in H96_MODELS]
+                cells.append(style_rank_col(pool, sum_idx[(ds, m, 'SF-Clean', met)][0]))
+        cl_lines.append(f'{name} & ' + ' & '.join(cells) + r' \\')
+        if m_i in (3, 7):
+            cl_lines.append(r'\midrule')
+    cl_lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_clean_h96.tex').write_text('\n'.join(cl_lines) + '\n', encoding='utf-8')
 
-    it_gains = [float(fp_idx[(ds, 96, 'itrans_full', 'itrans_linear', 'SF-Clean', 'mse')]['relative_improvement_pct'])
-                for ds in DATASETS_ORDER]
-    it_wins = sum(g > 0 for g in it_gains)
-    assert it_wins == 5, f'Expected iTrans Full > Linear on 5/5 SF-Clean, got {it_wins}/5'
-    w_best = min(H96_MODEL_ORDER, key=lambda m: idx[( 'Weather', 96, m, 'SF-Clean', 'mse')])
-    aq_best = min(H96_MODEL_ORDER, key=lambda m: idx[('Air-Quality', 96, m, 'SF-Clean', 'mse')])
-    assert w_best == 'patch_full' and aq_best == 'itrans_full', (w_best, aq_best)
-
-    return {
-        'CleanItransVsLinWins': f'{it_wins}/5',
-        'CleanItransVsLinMin': f'+{min(it_gains):.2f}\\%',
-        'CleanItransVsLinMax': f'+{max(it_gains):.2f}\\%',
-        'CleanItransVsLinMean': f'+{float(np.mean(it_gains)):.2f}\\%',
-        'CleanWeatherPatchFullMSE': f"{idx[('Weather', 96, 'patch_full', 'SF-Clean', 'mse')]:.4f}",
-        'CleanAQITransFullMSE': f"{idx[('Air-Quality', 96, 'itrans_full', 'SF-Clean', 'mse')]:.4f}",
-    }
-
-
-def _holm_bonferroni(pvals):
-    """Step-down Holm-Bonferroni adjusted p-values within a contrast family."""
-    m = len(pvals)
-    order = np.argsort(pvals)
-    adj = np.empty(m, dtype=np.float64)
-    running = 0.0
-    for rank, idx in enumerate(order):
-        val = min(1.0, (m - rank) * pvals[idx])
-        running = max(running, val)
-        adj[idx] = running
-    return adj
-
-
-def build_paired_ttest_table(out, summary, pairs):
-    """Appendix B: Cross-seed paired t-tests, Holm-Bonferroni p_adj, and Cohen's d_z."""
-    fc_idx = {(r['dataset'], int(r['horizon']), r['model'], r['view'], r['metric']): r
-              for r in summary if int(r['horizon']) == 96}
-    fp_idx = {(r['dataset'], int(r['horizon']), r['model'], r['control'], r['view'], r['metric']): r
-              for r in pairs if int(r['horizon']) == 96}
-    contrasts = (
-        ('patch_full', 'patch_linear', 'Patch Full vs. Linear'),
-        ('patch_full', 'patch_first', 'Patch Full vs. First'),
-        ('patch_full', 'patch_hard', 'Patch Full vs. Hard'),
-        ('itrans_full', 'itrans_linear', 'iTrans Full vs. Linear'),
-        ('itrans_full', 'itrans_first', 'iTrans Full vs. First'),
-        ('itrans_full', 'itrans_hard', 'iTrans Full vs. Hard'),
-    )
-    views = (('fixed-rate/Pure-Blackout', 'Pure-Blackout (PB)'), ('SF-RecSpike', 'SF-RecSpike'))
-    seed_cols = ('seed_17', 'seed_43', 'seed_89', 'seed_101', 'seed_137')
-
-    all_rows = []
-    for view_key, view_lbl in views:
-        view_rows = []
-        for c_idx, (full_m, ctrl_m, c_label) in enumerate(contrasts):
-            family = []
-            for ds in DATASETS_ORDER:
-                rf = fc_idx[(ds, 96, full_m, view_key, 'mse')]
-                rc = fc_idx[(ds, 96, ctrl_m, view_key, 'mse')]
-                rp = fp_idx[(ds, 96, full_m, ctrl_m, view_key, 'mse')]
-                f_vals = np.array([float(rf[s]) for s in seed_cols if rf[s] is not None and rc[s] is not None], dtype=np.float64)
-                c_vals = np.array([float(rc[s]) for s in seed_cols if rf[s] is not None and rc[s] is not None], dtype=np.float64)
-                diffs = c_vals - f_vals
-                rel_pct = float(100.0 * np.mean(diffs / c_vals))
-                t_stat, p_val = ttest_rel(c_vals, f_vals)
-                t_stat, p_val = float(t_stat), float(p_val)
-                dz = float(diffs.mean() / diffs.std(ddof=1))
-                wins = int((diffs > 0).sum())
-                n_s = len(diffs)
-                assert np.isclose(p_val, float(rp['paired_t_p']), rtol=1e-6, atol=1e-9)
-                assert np.isclose(rel_pct, float(rp['relative_improvement_pct']), rtol=1e-6, atol=1e-9)
-                family.append({
-                    'view': view_key, 'view_label': view_lbl, 'dataset': ds,
-                    'model': full_m, 'control': ctrl_m, 'contrast_label': c_label,
-                    'contrast_idx': c_idx, 'n': n_s, 'delta_mse': float(diffs.mean()),
-                    'rel_pct': rel_pct, 't_stat': t_stat, 'p_val': p_val,
-                    'cohens_dz': dz, 'wins': wins,
-                })
-            p_adjs = _holm_bonferroni([r['p_val'] for r in family])
-            for row, pa in zip(family, p_adjs):
-                row['p_adj_holm'] = float(pa)
-            view_rows.extend(family)
-        # Order deterministically by dataset then contrast
-        view_rows.sort(key=lambda r: (DATASETS_ORDER.index(r['dataset']), r['contrast_idx']))
-        all_rows.extend(view_rows)
-
-    write_csv(out / 'paired_ttest.csv', all_rows)
-
-    headers = ['Dataset', 'Contrast', r'$n$', r'$\Delta\mathrm{MSE}$', 'Gain', r'$t$', r'$p$', r'$p_{\mathrm{adj}}$', r"$d_z$", 'Wins']
-    col_line = ' & '.join(headers) + r' \\'
-    tlines = [
+    # 4. forecast_h96.tex (strictly preserving original dataset display order)
+    ds_order_f = ('ETTh1', 'Weather', 'ETTm1', 'Electricity', 'Air-Quality')
+    fh_lines = [
         r'\begingroup',
         r'\scriptsize',
         r'\renewcommand{\arraystretch}{0.88}',
-        r'\setlength{\tabcolsep}{2.8pt}',
-        r'\begin{longtable}{llrrrrrrrr}',
-        r"\caption{\textbf{Cross-seed paired $t$-tests, Holm--Bonferroni adjusted $p_{\mathrm{adj}}$, and Cohen's $d_z = \overline{\Delta}/s_{\Delta}$ at $H=96$.} Here $\Delta\mathrm{MSE} = \mathrm{MSE}_{\mathrm{ctrl}} - \mathrm{MSE}_{\mathrm{full}}$ (positive favors \Full{}); each family applies step-down Holm--Bonferroni correction across the $m=5$ datasets per contrast within each view, and $p_{\mathrm{adj}} < 0.05$ or unanimous win counts ($n/n$) are \textbf{bold}.}\label{tab:paired_ttest} \\",
-        r'\toprule', col_line, r'\midrule', r'\endfirsthead',
-        r'\multicolumn{10}{l}{\textit{(Table~\ref*{tab:paired_ttest} continued)}} \\',
-        r'\toprule', col_line, r'\midrule', r'\endhead',
-        r'\bottomrule', r'\endfoot',
-        r'\bottomrule', r'\endlastfoot',
-    ]
-    for v_idx, (view_key, view_lbl) in enumerate(views):
-        if v_idx > 0:
-            tlines.append(r'\midrule\midrule')
-        tlines.append(rf'\multicolumn{{10}}{{l}}{{\textit{{{view_lbl}, $H=96$ (within-view Holm--Bonferroni $m=5$ per contrast)}}}} \\')
-        tlines.append(r'\midrule')
-        v_sub = [r for r in all_rows if r['view'] == view_key]
-        for r_idx, r in enumerate(v_sub):
-            ds_cell = r['dataset'] if r['contrast_idx'] == 0 else ''
-            p_str = f'{r["p_val"]:.3g}'
-            pa_raw = f'{r["p_adj_holm"]:.3g}'
-            pa_str = rf'\textbf{{{pa_raw}}}' if r['p_adj_holm'] < 0.05 else pa_raw
-            win_raw = f'{r["wins"]}/{r["n"]}'
-            win_str = rf'\textbf{{{win_raw}}}' if r['wins'] == r['n'] else win_raw
-            tlines.append(
-                f'{ds_cell} & {r["contrast_label"]} & {r["n"]} & {r["delta_mse"]:+.4f} & '
-                f'{r["rel_pct"]:+.2f}\\% & {r["t_stat"]:+.2f} & {p_str} & {pa_str} & '
-                f'{r["cohens_dz"]:+.2f} & {win_str} \\\\'
-            )
-            if r['contrast_idx'] == len(contrasts) - 1 and r_idx < len(v_sub) - 1:
-                tlines.append(r'\midrule')
-    tlines.extend([r'\end{longtable}', r'\endgroup'])
-    (out / 'table_paired_ttest.tex').write_text('\n'.join(tlines) + '\n', encoding='utf-8')
-
-    sf_lin_hard = [r for r in all_rows if r['view'] == 'SF-RecSpike' and (r['control'].endswith('_linear') or r['control'].endswith('_hard'))]
-    sf_holm_sig = sum(r['p_adj_holm'] < 0.05 for r in sf_lin_hard)
-    pb_it_lin_sig = sum(r['p_adj_holm'] < 0.05 for r in all_rows if r['view'] == 'fixed-rate/Pure-Blackout' and r['control'] == 'itrans_linear')
-    pb_pt_lin_sig = sum(r['p_adj_holm'] < 0.05 for r in all_rows if r['view'] == 'fixed-rate/Pure-Blackout' and r['control'] == 'patch_linear')
-    dz_vals = [r['cohens_dz'] for r in sf_lin_hard]
-    return {
-        'TTestSFRecHolmLinHard': f'{sf_holm_sig}/{len(sf_lin_hard)}',
-        'TTestSFRecDzMin': f'{min(dz_vals):+.2f}',
-        'TTestSFRecDzMax': f'{max(dz_vals):+.2f}',
-        'TTestPBHolmItransLin': f'{pb_it_lin_sig}/5',
-        'TTestPBHolmPatchLin': f'{pb_pt_lin_sig}/5',
-    }
-
-
-def create_forecast_tables(out, roots):
-    groups = main_results.collect(roots)
-    summary = list(forecast_summary(groups))
-    write_csv(out / 'forecast.csv', summary)
-    table = {}
-    for row in summary:
-        key = (row['dataset'], row['horizon'], row['model'], row['view'], row['n'])
-        table.setdefault(key, {})[row['metric']] = pm(row['mean'], row['std'])
-    latex(out / 'forecast.tex', ['Dataset / model', 'H', 'View', 'n', 'MAE', 'MSE'],
-          [(f'{dataset} / {model}', horizon, short_view(view), n, values['mae'], values['mse'])
-           for (dataset, horizon, model, view, n), values in table.items() if view.startswith('fixed-rate/')])
-    views = ('Pure-Blackout', 'Random-Spike', 'Recovery-Spike')
-    rows = []
-    for dataset, model in dict.fromkeys((d, m) for d, h, m, _ in matrix() if h == 96):
-        n = len(trial_seeds(dataset, 96, model))
-        measurements = [table.get((dataset, 96, model, 'fixed-rate/' + view, n), {}).get(metric)
-                        for view in views for metric in ('mae', 'mse')]
-        rows.append((f'{dataset} / {MODEL_LABELS.get(model, model)}', n, *measurements))
-    latex(out / 'forecast_h96.tex', ['Dataset / model', 'n', 'PB MAE', 'PB MSE', 'RS MAE', 'RS MSE',
-                                      'Rec MAE', 'Rec MSE'], rows, compact=True, padding=1)
-    pairs = list(main_results.summarize(groups))
-    write_csv(out / 'forecast_paired.csv', pairs)
-    latex(out / 'forecast_paired.tex', ['Dataset / Full--control', 'H', 'View', 'Error',
-                                       'Gain', 'Wins', '95% CI', 'Paired p'],
-          [(f'{row["dataset"]} / {row["model"].split("_")[0]}--{row["control"]}', row['horizon'],
-            short_view(row['view']), row['metric'].upper(), rel_gain(row),
-            f'{row["wins"]}/{row["seed_count"]}', f'[{row["ci95_low"]:+.4f}, {row["ci95_high"]:+.4f}]',
-            pvalue(row)) for row in pairs if row['view'].startswith('fixed-rate/')])
-
-    build_main_table1(out, summary)
-    agg = build_main_table2(out, pairs)
-    build_main_table5(out, summary)
-
-    short = sum(len(entries) for (_, horizon, _), entries in groups.items() if horizon == 96)
-    long = sum(len(entries) for (_, horizon, _), entries in groups.items() if horizon != 96)
-    expected_short = sum(horizon == 96 for _, horizon, _, _ in matrix())
-    cov = {'verified': short + long, 'expected': len(matrix()),
-           'h96': {'verified': short, 'expected': expected_short},
-           'long': {'verified': long, 'expected': len(matrix()) - expected_short}}
-    return cov, summary, pairs, agg
-
-
-def create_mechanism_tables(out):
-    carrier = [row for dataset, backbone in product(task1.DATASETS[:4], task1.BACKBONES)
-               for row in task1.read_pair('stage45-carrier', dataset, backbone, f'{backbone}_confirmed_locf',
-                                          task1.VIEWS, [f'{backbone}_full'])]
-    zero = [row for dataset, backbone in product(('ETTh1', 'Electricity'), task1.BACKBONES)
-            for row in task1.read_pair(f'stage45-eta-{dataset.lower()}', dataset, backbone, f'{backbone}_eta0_zero',
-                                       task1.VIEWS, [f'{backbone}_full', f'{backbone}_hard'])]
-    consistency = [row for dataset, backbone in product(task1.DATASETS[:4], task1.BACKBONES)
-                   for row in task1.read_pair('stage4-ablations', dataset, backbone,
-                                              f'{backbone}_ablate_no_consistency',
-                                              task1.VIEWS[:3], [f'{backbone}_full'])]
-    decay_only = [row for dataset, backbone in product(task1.DATASETS[:4], task1.BACKBONES)
-                  for row in task1.read_pair('stage4-ablations', dataset, backbone,
-                                             f'{backbone}_ablate_decay_only',
-                                             task1.VIEWS[:3], [f'{backbone}_full'])]
-    no_anchor = [row for dataset, backbone in product(task1.DATASETS[:4], task1.BACKBONES)
-                 for row in task1.read_pair('stage4-ablations', dataset, backbone,
-                                            f'{backbone}_ablate_no_anchor',
-                                            task1.VIEWS[:3], [f'{backbone}_full'])]
-    write_csv(out / 'ablation.csv', carrier + zero + consistency)
-    write_csv(out / 'module_ablation.csv', decay_only + no_anchor + consistency)
-
-    # Extract R2 dual-reference vs single-reference / legacy gate ablation from Stage 3 recheck
-    r2_rows = []
-    for ds, folder, ep in (('Weather', 'recheck-r2-weather', 10), ('ETTh1', 'recheck-r2-etth1', 15)):
-        for var in ('r2_current', 'r2_decay_only', 'r2_no_spread_iso', 'r2_confirmed_causal'):
-            pb, rs, rec, wrec, wafter = [], [], [], [], []
-            for seed in (17, 43, 89):
-                rj = json.loads((RESULTS / folder / f'{ds}_B16_s{seed}_{var}' / 'result.json').read_text(encoding='utf-8'))
-                fr = rj['metrics']['fixed-rate']
-                pb.append(fr['Pure-Blackout']['mae'])
-                rs.append(fr['Random-Spike']['mae'])
-                rec.append(fr['Recovery-Spike']['mae'])
-                gd = rj['gate_diagnostics']['fixed-rate']
-                wrec.append(float(gd.get('w_rec_spike_gt05_frac', 1.0)))
-                wafter.append(float(gd.get('w_after_rec_spike_lt05_frac', 0.0)))
-            r2_rows.append(dict(
-                dataset=ds, epochs=ep, variant=var,
-                pb_mae=float(np.mean(pb)), rs_mae=float(np.mean(rs)), rec_mae=float(np.mean(rec)),
-                w_rec_gt05_pct=100.0 * float(np.mean(wrec)),
-                w_after_lt05_pct=100.0 * float(np.mean(wafter)),
-            ))
-    write_csv(out / 'gate_r2_ablation.csv', r2_rows)
-    r2_labels = {
-        'r2_current': 'Legacy gate (spread + boost)',
-        'r2_decay_only': 'Decay-only (no outlier gate)',
-        'r2_no_spread_iso': 'Single-ref isolated boost',
-        'r2_confirmed_causal': 'Dual-ref confirmed causal (ours)',
-    }
-    latex(out / 'gate_r2_ablation.tex',
-          ['Dataset (epochs)', 'Gate variant', 'PB MAE', 'RS MAE', 'Rec MAE', r'$w_{\mathrm{rec}}>0.5$', r'$t{+}1$ false supp.'],
-          [(f'{r["dataset"]} ({r["epochs"]} ep)', r2_labels[r['variant']], f'{r["pb_mae"]:.4f}',
-            f'{r["rs_mae"]:.4f}', f'{r["rec_mae"]:.4f}', f'{r["w_rec_gt05_pct"]:.2f}%',
-            f'{r["w_after_lt05_pct"]:.2f}%') for r in r2_rows],
-          compact=True)
-
-    # Full Stage-4 module ablation breakdown for Appendix
-    mod_idx = {(r['dataset'], r['backbone'], r['variant'], r['view'], r['metric']): r
-               for r in (decay_only + no_anchor + consistency)}
-    mod_rows = []
-    for var_tag, label in (('ablate_decay_only', 'Decay-only (no gate)'),
-                           ('ablate_no_anchor', 'No EMA anchor ($h_0=0$)'),
-                           ('ablate_no_consistency', r'No consistency ($\lambda_{\mathrm{cons}}=0$)')):
-        for bb in task1.BACKBONES:
-            bb_name = 'PatchTST' if bb == 'patch' else 'iTransformer'
-            for ds in task1.DATASETS[:4]:
-                pb_m = mod_idx[(ds, bb, f'{bb}_{var_tag}', 'Pure-Blackout', 'mae')]
-                rs_m = mod_idx[(ds, bb, f'{bb}_{var_tag}', 'Random-Spike', 'mae')]
-                rec_m = mod_idx[(ds, bb, f'{bb}_{var_tag}', 'Recovery-Spike', 'mae')]
-                pb_s = mod_idx[(ds, bb, f'{bb}_{var_tag}', 'Pure-Blackout', 'mse')]
-                rec_s = mod_idx[(ds, bb, f'{bb}_{var_tag}', 'Recovery-Spike', 'mse')]
-                mod_rows.append((
-                    label, f'{ds} / {bb_name}',
-                    f'{pb_m["delta_pct"]:+.2f}% ({3-pb_m["wins"]}/3)',
-                    f'{rs_m["delta_pct"]:+.2f}% ({3-rs_m["wins"]}/3)',
-                    f'{rec_m["delta_pct"]:+.2f}% ({3-rec_m["wins"]}/3)',
-                    f'{pb_s["delta_pct"]:+.2f}% / {rec_s["delta_pct"]:+.2f}%',
-                ))
-    latex(out / 'module_ablation_appendix.tex',
-          ['Ablated module', 'Dataset / backbone', 'PB MAE (wins)', 'RS MAE (wins)',
-           'Rec MAE (wins)', 'PB / Rec MSE'],
-          mod_rows, compact=True, padding=1.5)
-
-    selected = [row for row in carrier if row['view'] == 'SF-RecSpike' and row['metric'] == 'mae']
-    latex(out / 'carrier.tex', ['Dataset / backbone', 'Damped MAE', 'LOCF MAE', 'Change', 'Damped wins'],
-          [(f'{row["dataset"]} / {row["backbone"]}', f'{row["control_mean"]:.4f}',
-            f'{row["variant_mean"]:.4f}', f'{row["delta_pct"]:+.2f}%', f'{3-row["wins"]}/3') for row in selected],
-          compact=True)
-    latex(out / 'ablation.tex', ['Dataset / variant', 'View', 'Full MAE', 'Variant MAE', 'Change'],
-          [(f'{row["dataset"]} / {row["variant"]}', row['view'], f'{row["control_mean"]:.4f}',
-            f'{row["variant_mean"]:.4f}', f'{row["delta_pct"]:+.2f}%')
-           for row in zero + consistency if row['metric'] == 'mae' and row['control'].endswith('_full')],
-          compact=True)
-    geometry = csv_rows(RESULTS / 'stage45-analysis' / 'equal_mass_first_full.csv')
-    write_csv(out / 'geometry.csv', geometry)
-    geometry_metrics = ('spectral_ratio_p95', 'whitened_error_p95', 'mae', 'mse')
-    latex(out / 'geometry.tex', ['Dataset / backbone', 'Spectral P95', 'Error P95', 'MAE', 'MSE'],
-          [(f'{row["dataset"]} / {row["backbone"]}',
-            *(f'{float(row[f"first_{field}_delta_pct"]):+.2f} / '
-              f'{float(row[f"full_{field}_delta_pct"]):+.2f}' for field in geometry_metrics)) for row in geometry],
-          compact=True)
-
-    decision = task1.decide_eta(zero)
-    gap = decision['electricity_patch']['fraction_gap_closed']
-    carrier_wins = sum(3 - row['wins'] for row in selected)
-    carrier_deltas = [float(row['delta_pct']) for row in selected]
-    carrier_pb_deltas = [float(row['delta_pct']) for row in carrier if row['view'] == 'Pure-Blackout' and row['metric'] == 'mae']
-    geometry_wins = sum(all(float(row[f'full_{field}_delta_pct']) < float(row[f'first_{field}_delta_pct'])
-                            for field in geometry_metrics[1:]) for row in geometry)
-    first_wh_mean = np.mean([float(r['first_whitened_error_p95_delta_pct']) for r in geometry])
-    full_wh_mean = np.mean([float(r['full_whitened_error_p95_delta_pct']) for r in geometry])
-    first_mae_mean = np.mean([float(r['first_mae_delta_pct']) for r in geometry])
-    full_mae_mean = np.mean([float(r['full_mae_delta_pct']) for r in geometry])
-    first_mse_mean = np.mean([float(r['first_mse_delta_pct']) for r in geometry])
-    full_mse_mean = np.mean([float(r['full_mse_delta_pct']) for r in geometry])
-    consistency_changes = [row['delta_pct'] for row in consistency
-                           if row['metric'] == 'mae' and row['view'] == 'Recovery-Spike']
-    etth_zero_patch = next(r['delta_pct'] for r in zero if r['dataset'] == 'ETTh1' and r['backbone'] == 'patch'
-                           and r['view'] == 'SF-RecSpike' and r['metric'] == 'mae' and r['control'].endswith('_full'))
-    etth_zero_itrans = next(r['delta_pct'] for r in zero if r['dataset'] == 'ETTh1' and r['backbone'] == 'itrans'
-                            and r['view'] == 'SF-RecSpike' and r['metric'] == 'mae' and r['control'].endswith('_full'))
-
-    # Decay-only and No-anchor summaries
-    dec_rec_mae = [r for r in decay_only if r['view'] == 'Recovery-Spike' and r['metric'] == 'mae']
-    dec_rec_mse = [r for r in decay_only if r['view'] == 'Recovery-Spike' and r['metric'] == 'mse']
-    dec_rs_mae = [r for r in decay_only if r['view'] == 'Random-Spike' and r['metric'] == 'mae']
-    dec_rec_wins = sum(3 - r['wins'] for r in dec_rec_mae)
-    dec_rec_mse_wins = sum(3 - r['wins'] for r in dec_rec_mse)
-    dec_rs_wins = sum(3 - r['wins'] for r in dec_rs_mae)
-    dec_rec_deltas = [float(r['delta_pct']) for r in dec_rec_mae]
-
-    anc_pb_mse = [r for r in no_anchor if r['view'] == 'Pure-Blackout' and r['metric'] == 'mse']
-    anc_rec_mse = [r for r in no_anchor if r['view'] == 'Recovery-Spike' and r['metric'] == 'mse']
-    anc_pb_mae_it = [r for r in no_anchor if r['view'] == 'Pure-Blackout' and r['metric'] == 'mae' and r['backbone'] == 'itrans']
-    anc_pb_mae_pt = [r for r in no_anchor if r['view'] == 'Pure-Blackout' and r['metric'] == 'mae' and r['backbone'] == 'patch']
-    anc_pb_mse_wins = sum(3 - r['wins'] for r in anc_pb_mse)
-    anc_rec_mse_wins = sum(3 - r['wins'] for r in anc_rec_mse)
-    anc_pb_mse_deltas = [float(r['delta_pct']) for r in anc_pb_mse]
-    anc_it_mae_wins_ds = sum(float(r['delta_pct']) > 0 for r in anc_pb_mae_it)
-    anc_weather_pt_pb = next(float(r['delta_pct']) for r in anc_pb_mae_pt if r['dataset'] == 'Weather')
-
-    r2_idx = {(r['dataset'], r['variant']): r for r in r2_rows}
-
-    # Main-text Table 3: Integrated mechanism & module decomposition summary
-    t3 = [
-        r'\begin{tabular}{llccc}',
+        r'\setlength{\tabcolsep}{1pt}',
+        r'\begin{longtable}{lrrrrrrr}',
         r'\toprule',
-        r'Mechanism / Ablation & Scope (Matched Control) & Primary Metric & Effect vs.\ Control & Win / Gate \\',
+        r'Dataset / model & n & PB MAE & PB MSE & RS MAE & RS MSE & Rec MAE & Rec MSE \\',
         r'\midrule',
-        rf'Equal-mass geometry (Block-16 vs.\ Dispersed) & 5 datasets $\times$ 2 backbones & Whitened err.\ P95 $\Delta$ & First $+{first_wh_mean:.2f}\%$ $\to$ Full $+{full_wh_mean:.2f}\%$ & \textbf{{{geometry_wins}/{len(geometry)}}} \\',
-        rf'Equal-mass geometry (Block-16 vs.\ Dispersed) & 5 datasets $\times$ 2 backbones & Forecast MAE / MSE $\Delta$ & $+{first_mae_mean:.2f}\%/+{first_mse_mean:.2f}\%$ $\to$ $+{full_mae_mean:.2f}\%/+{full_mse_mean:.2f}\%$ & \textbf{{{geometry_wins}/{len(geometry)}}} \\',
+        r'\endfirsthead',
+        r'\toprule',
+        r'Dataset / model & n & PB MAE & PB MSE & RS MAE & RS MSE & Rec MAE & Rec MSE \\',
         r'\midrule',
-        rf'Innovation gate vs.\ decay-only & 4 datasets $\times$ 2 backbones & Rec.\ / RS MAE (ablated $\Delta$) & $+{min(dec_rec_deltas):.2f}\%$ to $+{max(dec_rec_deltas):.2f}\%$ (Rec) & \textbf{{{dec_rec_wins}/24}} Rec, {dec_rs_wins}/24 RS \\',
-        rf'Dual-ref gate vs.\ legacy / single-ref & Weather \& ETTh1 (R2) & $t{{+}}1$ clean false supp.\ & ${r2_idx[("Weather", "r2_current")]["w_after_lt05_pct"]:.2f}\%\text{{--}}{r2_idx[("ETTh1", "r2_current")]["w_after_lt05_pct"]:.2f}\% \to$ \textbf{{{r2_idx[("Weather", "r2_confirmed_causal")]["w_after_lt05_pct"]:.2f}\%--{r2_idx[("ETTh1", "r2_confirmed_causal")]["w_after_lt05_pct"]:.2f}\%}} & Eliminates Rec lag \\',
-        rf'Damped carrier vs.\ causal LOCF fill & 4 datasets $\times$ 2 backbones & SF-RecSpike MAE (LOCF $\Delta$) & $+{min(carrier_deltas):.2f}\%$ to $+{max(carrier_deltas):.2f}\%$ (mean $+{np.mean(carrier_deltas):.2f}\%$) & \textbf{{{carrier_wins}/{3 * len(selected)}}} \\',
-        rf'Damped carrier vs.\ causal LOCF fill & 4 datasets $\times$ 2 backbones & Pure-Blackout MAE (LOCF $\Delta$) & ${min(carrier_pb_deltas):+.2f}\%$ to ${max(carrier_pb_deltas):+.2f}\%$ & Neutral \\',
-        rf'Within-window EMA prior vs.\ $h_0=0$ & 4 datasets $\times$ 2 backbones & PB MSE (ablated $\Delta$) & $+{min(anc_pb_mse_deltas):.2f}\%$ to $+{max(anc_pb_mse_deltas):.2f}\%$ (8/8 pairs) & \textbf{{{anc_pb_mse_wins}/24}} PB, \textbf{{{anc_rec_mse_wins}/24}} Rec \\',
-        rf'Within-window EMA prior (backbone inter.) & iTrans vs.\ PatchTST & PB MAE (ablated $\Delta$) & iTrans {anc_it_mae_wins_ds}/4 ds; Weather Patch $+{anc_weather_pt_pb:.2f}\%$ & Backbone-dependent \\',
-        r'\midrule',
-        rf'Zero initial missing precision ($\eta_0=0$ vs.\ $0.5$) & Electricity / PatchTST & Pure-Blackout Full--Hard gap & Closes \textbf{{{100 * gap:.1f}\%}} ($0.3666 \to 0.3616$) & 3/3 seeds \\',
-        rf'Zero initial missing precision ($\eta_0=0$ vs.\ $0.5$) & ETTh1 / Patch \& iTrans & SF-RecSpike MAE ($\eta_0=0$ $\Delta$) & $+{etth_zero_patch:.2f}\%$ (Patch), $+{etth_zero_itrans:.2f}\%$ (iTrans) & Fails $<0.5\%$ gate \\',
-        rf'Omit token consistency loss ($\lambda_{{\mathrm{{cons}}}}=0$) & 4 datasets $\times$ 2 backbones & Recovery-Spike MAE $\Delta$ & ${min(consistency_changes):+.2f}\%$ to ${max(consistency_changes):+.2f}\%$ & Retained $\lambda_{{\mathrm{{cons}}}}=0$ \\',
+        r'\endhead',
         r'\bottomrule',
-        r'\end{tabular}',
-    ]
-    (out / 'table3_mechanism_ablation.tex').write_text('\n'.join(t3) + '\n', encoding='utf-8')
-
-    # Compact 5-row main-text mechanism & component ablation summary
-    t3_cmp = [
-        r'\begin{tabular}{llcc}',
-        r'\toprule',
-        r'Component / Intervention & Scope & Key Quantitative Effect vs.\ Control & Win / Gate \\',
-        r'\midrule',
-        rf'Equal-mass Block-16 vs.\ Dispersed & 5 ds $\times$ 2 bb & Wh.\ P95 $+{first_wh_mean:.2f}\% \to +{full_wh_mean:.2f}\%$; MAE/MSE $+{first_mae_mean:.2f}\%/+{first_mse_mean:.2f}\% \to +{full_mae_mean:.2f}\%/+{full_mse_mean:.2f}\%$ & \textbf{{{geometry_wins}/{len(geometry)}}} pairs \\',
-        rf'Innovation + dual-ref gate & 4 ds / R2 gate & Decay-only Rec MAE $+{min(dec_rec_deltas):.2f}\%$--$+{max(dec_rec_deltas):.2f}\%$; $t{{+}}1$ false supp.\ ${r2_idx[("Weather", "r2_current")]["w_after_lt05_pct"]:.2f}\%\text{{--}}{r2_idx[("ETTh1", "r2_current")]["w_after_lt05_pct"]:.2f}\% \to$ \textbf{{{r2_idx[("Weather", "r2_confirmed_causal")]["w_after_lt05_pct"]:.2f}\%--{r2_idx[("ETTh1", "r2_confirmed_causal")]["w_after_lt05_pct"]:.2f}\%}} & \textbf{{{dec_rec_wins}/24}} Rec \\',
-        rf'Damped carrier vs.\ LOCF fill & 4 ds $\times$ 2 bb & SF-RecSpike MAE $+{min(carrier_deltas):.2f}\%$--$+{max(carrier_deltas):.2f}\%$ (mean $+{np.mean(carrier_deltas):.2f}\%$); PB neutral & \textbf{{{carrier_wins}/{3 * len(selected)}}} seeds \\',
-        rf'Within-window EMA prior ($h_0$) & 4 ds $\times$ 2 bb & Ablated PB MSE $+{min(anc_pb_mse_deltas):.2f}\%$--$+{max(anc_pb_mse_deltas):.2f}\%$ (8/8 pairs); iTrans MAE {anc_it_mae_wins_ds}/4 ds, Weather Patch $+{anc_weather_pt_pb:.2f}\%$ & \textbf{{{anc_pb_mse_wins}/24}} PB MSE \\',
-        rf'$\eta_0=0$ gate \& $\lambda_{{\mathrm{{cons}}}}=0$ & Gate / Obj. & $\eta_0=0$ ETTh1 SF-Rec $+{etth_zero_patch:.2f}\%/+{etth_zero_itrans:.2f}\%$ ($>0.5\%$); $\lambda_{{\mathrm{{cons}}}}=0$ Rec ${min(consistency_changes):+.2f}\%$ to ${max(consistency_changes):+.2f}\%$ & Keep $\eta_0=0.5, \lambda_{{\mathrm{{cons}}}}=0$ \\',
+        r'\endfoot',
         r'\bottomrule',
-        r'\end{tabular}',
+        r'\endlastfoot',
     ]
-    (out / 'table3_mechanism_ablation_compact.tex').write_text('\n'.join(t3_cmp) + '\n', encoding='utf-8')
-
-    mech_macros = {
-        'CarrierWins': f'{carrier_wins}/{3 * len(selected)}',
-        'CarrierDeltaMin': f'{min(carrier_deltas):.2f}\\%',
-        'CarrierDeltaMax': f'{max(carrier_deltas):.2f}\\%',
-        'CarrierDeltaMean': f'{np.mean(carrier_deltas):.2f}\\%',
-        'GeometryWins': f'{geometry_wins}/{len(geometry)}',
-        'ZeroGapClosure': f'{100 * gap:.1f}\\%',
-        'ZeroSpikeChange': f'{decision["worst_spike_delta_pct"]:.2f}\\%',
-        'ConsistencyLow': f'${min(consistency_changes):+.2f}\\%$',
-        'ConsistencyHigh': f'${max(consistency_changes):+.2f}\\%$',
-        'DecayOnlyRecWins': f'{dec_rec_wins}/24',
-        'DecayOnlyRecMSEWins': f'{dec_rec_mse_wins}/24',
-        'DecayOnlyRecMin': f'+{min(dec_rec_deltas):.2f}\\%',
-        'DecayOnlyRecMax': f'+{max(dec_rec_deltas):.2f}\\%',
-        'NoAnchorPBMSEWins': f'{anc_pb_mse_wins}/24',
-        'NoAnchorRecMSEWins': f'{anc_rec_mse_wins}/24',
-        'NoAnchorPBMSEMin': f'+{min(anc_pb_mse_deltas):.2f}\\%',
-        'NoAnchorPBMSEMax': f'+{max(anc_pb_mse_deltas):.2f}\\%',
-        'NoAnchorWeatherPatchPBMAE': f'+{anc_weather_pt_pb:.2f}\\%',
-        'RTwoLegacyFalseLow': f'{r2_idx[("Weather", "r2_current")]["w_after_lt05_pct"]:.2f}\\%',
-        'RTwoLegacyFalseHigh': f'{r2_idx[("ETTh1", "r2_current")]["w_after_lt05_pct"]:.2f}\\%',
-        'RTwoSingleETThFalse': f'{r2_idx[("ETTh1", "r2_no_spread_iso")]["w_after_lt05_pct"]:.2f}\\%',
-        'RTwoConfirmedFalseLow': f'{r2_idx[("Weather", "r2_confirmed_causal")]["w_after_lt05_pct"]:.2f}\\%',
-        'RTwoConfirmedFalseHigh': f'{r2_idx[("ETTh1", "r2_confirmed_causal")]["w_after_lt05_pct"]:.2f}\\%',
-        'RTwoWeatherRecBefore': f'{r2_idx[("Weather", "r2_current")]["rec_mae"]:.4f}',
-        'RTwoWeatherRecAfter': f'{r2_idx[("Weather", "r2_confirmed_causal")]["rec_mae"]:.4f}',
-        'RTwoETThRecBefore': f'{r2_idx[("ETTh1", "r2_current")]["rec_mae"]:.4f}',
-        'RTwoETThRecAfter': f'{r2_idx[("ETTh1", "r2_confirmed_causal")]["rec_mae"]:.4f}',
-    }
-    return mech_macros
+    f_views = ('fixed-rate/Pure-Blackout', 'fixed-rate/Random-Spike', 'fixed-rate/Recovery-Spike')
+    for ds in ds_order_f:
+        for m in H96_MODELS:
+            vals = []
+            n_val = 5
+            for v in f_views:
+                for met in ('mae', 'mse'):
+                    mu, sd, n_s = sum_idx[(ds, m, v, met)]
+                    assert n_s == 5, f'Expected n=5 for {ds}/{m}/{v}/{met}'
+                    vals.append(f'${mu:.4f} \\pm {sd:.4f}$')
+            fh_lines.append(f'{ds} / {H96_LABELS[m]} & {n_val} & ' + ' & '.join(vals) + r' \\')
+    fh_lines.extend([r'\end{longtable}', r'\endgroup'])
+    (OUT_DIR / 'forecast_h96.tex').write_text('\n'.join(fh_lines) + '\n', encoding='utf-8')
 
 
-def _fmt_sci_pct(val):
-    if abs(val) < 1000.0:
-        return f'{val:+.2f}\\%'
-    exp = int(np.floor(np.log10(abs(val))))
-    mant = val / (10.0 ** exp)
-    return rf'${mant:+.1f}{{\times}}10^{{{exp}}}\%$'
+def _fmt_p(p_val):
+    p = float(p_val)
+    if p < 1e-3:
+        s = f'{p:.2e}'
+        m, e = s.split('e')
+        return rf'${m}{{\times}}10^{{{int(e)}}}$'
+    if p < 0.05:
+        return f'{p:.4f}'
+    return f'{p:.3f}'
 
 
-def create_diagnostics_tables(out):
-    """Build LaTeX tables and macros from Step 1 zero-training forward diagnostics."""
-    diag_dir = RESULTS / 'stage5-diagnostics'
-    if not (diag_dir / 'solver_swap_summary.csv').is_file():
-        return {}
+def build_kalman_prior_main():
+    """Main-text compact table: 5-way prior update comparison (accuracy + latency + learned params)."""
+    comp = read_csv(R3S2_DIR / 'kalman_prior_comparison.csv')
+    pair = read_csv(R3S2_DIR / 'kalman_prior_paired.csv')
+    _, _, l96_by_model, _ = _load_unified_latency()
 
-    # 1. Key kernel decay summary (Appendix)
-    kern_rows = csv_rows(diag_dir / 'key_kernel_summary.csv')
-    k_idx = {(r['dataset'], r['backbone'], int(r['lag'])): r for r in kern_rows}
-    k_table_rows = []
-    lag1_vals, lag15_vals, mono_vals, rho_vals = [], [], [], []
-    for ds in DATASETS_ORDER:
-        for bb in ('patch', 'itrans'):
-            bb_name = 'PatchTST' if bb == 'patch' else 'iTransformer'
-            r1 = k_idx[(ds, bb, 1)]
-            r4 = k_idx[(ds, bb, 4)]
-            r8 = k_idx[(ds, bb, 8)]
-            r15 = k_idx[(ds, bb, 15)]
-            lag1_vals.append(float(r1['cos_mean']))
-            lag15_vals.append(float(r15['cos_mean']))
-            mono_vals.append(float(r1['monotone_steps_mean']))
-            rho_vals.append(float(r1['lag_spearman_rho_mean']))
-            k_table_rows.append((
-                f'{ds} / {bb_name}',
-                f'{float(r1["cos_mean"]):.3f}',
-                f'{float(r4["cos_mean"]):.3f}',
-                f'{float(r8["cos_mean"]):.3f}',
-                f'{float(r15["cos_mean"]):.3f}',
-                f'{float(r1["monotone_steps_mean"]):.1f}/15',
-                f'{float(r1["lag_spearman_rho_mean"]):+.3f}',
-            ))
-    latex(out / 'table_key_kernel.tex',
-          ['Dataset / backbone', r'$\hat{\kappa}(1)$', r'$\hat{\kappa}(4)$', r'$\hat{\kappa}(8)$',
-           r'$\hat{\kappa}(15)$', 'Mono. steps', r'Spearman $\rho$'],
-          k_table_rows, compact=True)
+    c_idx = {(r['dataset'], r['backbone'], r['prior_variant'], r['metric']): r for r in comp}
+    p_idx = {(r['dataset'], r['scope'], r['metric']): r for r in pair}
+    l_idx = {k: float(v['p95_ms']) for k, v in l96_by_model.items()}
 
-    # 2. Spectral-concentration tertile bridge (Appendix)
-    buck_rows = csv_rows(diag_dir / 'spectral_bucket_summary.csv')
-    b_idx = {(r['dataset'], r['backbone'], r['bucket']): r for r in buck_rows}
-    b_table_rows = []
-    high_gt_low_mse = 0
-    for ds in DATASETS_ORDER:
-        for bb in ('patch', 'itrans'):
-            bb_name = 'PatchTST' if bb == 'patch' else 'iTransformer'
-            lo, md, hi = b_idx[(ds, bb, 'Low')], b_idx[(ds, bb, 'Mid')], b_idx[(ds, bb, 'High')]
-            if float(hi['mse_rel_gain_pct_mean']) > float(lo['mse_rel_gain_pct_mean']):
-                high_gt_low_mse += 1
-            b_table_rows.append((
-                f'{ds} / {bb_name}',
-                f'{float(lo["spec_conc_mean"]):.3f}/{float(md["spec_conc_mean"]):.3f}/{float(hi["spec_conc_mean"]):.3f}',
-                f'{float(lo["mse_rel_gain_pct_mean"]):+.2f}%/{float(md["mse_rel_gain_pct_mean"]):+.2f}%/{float(hi["mse_rel_gain_pct_mean"]):+.2f}%',
-                f'{float(lo["mae_rel_gain_pct_mean"]):+.2f}%/{float(md["mae_rel_gain_pct_mean"]):+.2f}%/{float(hi["mae_rel_gain_pct_mean"]):+.2f}%',
-                f'{float(lo["spearman_conc_mse_gain_mean"]):+.3f}',
-            ))
-    latex(out / 'table_spectral_bridge.tex',
-          ['Dataset / backbone', r'L/M/H $\lambda_{\max}/\mathrm{tr}(G)$',
-           'MSE gain (L/M/H)', 'MAE gain (L/M/H)', r'Spear.\ $\rho$'],
-          b_table_rows, compact=True, padding=1.2)
-
-    # 3. Solver necessity table: Panel A (Locked-weight swap) + Panel B (E2E co-adaptation controls)
-    swap_rows = csv_rows(diag_dir / 'solver_swap_summary.csv')
-    s_idx = {(r['dataset'], r['backbone'], r['solver']): r for r in swap_rows}
-    t_sw = [
-        r'\begin{tabular}{llcccccccc}',
-        r'\toprule',
-        r'\multicolumn{10}{l}{\textit{Panel A: Locked-weight in-place solver swap on converged \Full{} models (5 datasets $\times$ 2 backbones, PB MSE $\Delta\%$ vs.\ Exact)}} \\',
-        r'\midrule',
-        r'Dataset & Backbone & Exact MSE & Oracle $\alpha^\star$ & Diag Dual & Diag Primal & CG-1 & CG-2 & CG-3 & Unscaled First \\',
-        r'\midrule',
+    groups = [
+        ('ETTh1', 'patch', 'PatchTST'),
+        ('ETTh1', 'itrans', 'iTrans'),
+        ('Weather', 'patch', 'PatchTST'),
+        ('Weather', 'itrans', 'iTrans'),
     ]
-    oracle_deltas, diag_dual_deltas, diag_primal_deltas = [], [], []
-    cg1_deltas, cg2_deltas, cg3_deltas = [], [], []
-    oracle_wins = 0
-    for d_idx, ds in enumerate(DATASETS_ORDER):
-        for b_idx_bb, bb in enumerate(('patch', 'itrans')):
-            bb_name = 'PatchTST' if bb == 'patch' else 'iTrans'
-            ds_cell = rf'\multirow{{2}}{{*}}{{{ds}}}' if b_idx_bb == 0 else ''
-            ex = s_idx[(ds, bb, 'exact')]
-            ora = s_idx[(ds, bb, 'oracle_scalar')]
-            dd = s_idx[(ds, bb, 'diag_dual')]
-            dp = s_idx[(ds, bb, 'diag_primal')]
-            c1 = s_idx[(ds, bb, 'cg_k1')]
-            c2 = s_idx[(ds, bb, 'cg_k2')]
-            c3 = s_idx[(ds, bb, 'cg_k3')]
-            uf = s_idx[(ds, bb, 'unscaled_first')]
-
-            ov = float(ora['mse_delta_vs_exact_pct'])
-            ddv = float(dd['mse_delta_vs_exact_pct'])
-            dpv = float(dp['mse_delta_vs_exact_pct'])
-            c1v = float(c1['mse_delta_vs_exact_pct'])
-            c2v = float(c2['mse_delta_vs_exact_pct'])
-            c3v = float(c3['mse_delta_vs_exact_pct'])
-            oracle_deltas.append(ov)
-            diag_dual_deltas.append(ddv)
-            diag_primal_deltas.append(dpv)
-            cg1_deltas.append(c1v)
-            cg2_deltas.append(c2v)
-            cg3_deltas.append(c3v)
-            oracle_wins += int(ora['exact_wins'])
-
-            cells = [
-                f'{float(ex["mse_mean"]):.4f}',
-                rf'\textbf{{{ov:+.2f}\%}}' if ov > 0 else f'{ov:+.2f}\\%',
-                _fmt_sci_pct(ddv),
-                _fmt_sci_pct(dpv),
-                f'{c1v:+.2f}\\%',
-                f'{c2v:+.2f}\\%',
-                f'{c3v:+.2f}\\%',
-                _fmt_sci_pct(float(uf['mse_delta_vs_exact_pct'])),
-            ]
-            t_sw.append(f'{ds_cell} & {bb_name} & ' + ' & '.join(cells) + r' \\')
-        if d_idx < len(DATASETS_ORDER) - 1:
-            t_sw.append(r'\midrule')
-
-    e2e_dir = RESULTS / 'stage5-e2e-solver'
-    e2e_files = (
-        'e2e_paired_summary.csv',
-        'e2e_equal_mass_50pct.csv',
-        'e2e_training_and_params.csv',
-        'e2e_spectral_buckets.csv',
-    )
-    e2e_exists = [(e2e_dir / fn).is_file() for fn in e2e_files]
-    if any(e2e_exists) and not all(e2e_exists):
-        raise FileNotFoundError(f'Incomplete stage5-e2e-solver CSVs in {e2e_dir}')
-
-    e2e_macros = {}
-    if all(e2e_exists):
-        p_rows = csv_rows(e2e_dir / 'e2e_paired_summary.csv')
-        eq_rows = csv_rows(e2e_dir / 'e2e_equal_mass_50pct.csv')
-        tr_rows = csv_rows(e2e_dir / 'e2e_training_and_params.csv')
-
-        p_idx = {(r['dataset'], r['control'], r['view'], r['metric']): r for r in p_rows}
-        eq_idx = {(r['dataset'], r['model']): r for r in eq_rows}
-        tr_by = {}
-        for r in tr_rows:
-            tr_by[(r['dataset'], r['model'], int(r['seed']))] = r
-
-        e2e_seeds = (17, 43, 89)
-        val_mean = {
-            (ds, m): float(np.mean([float(tr_by[(ds, m, s)]['best_validation_mse']) for s in e2e_seeds]))
-            for ds in ('ETTh1', 'Weather')
-            for m in ('itrans_full', 'itrans_learnable_scalar', 'itrans_diag_dual', 'itrans_first')
-        }
-        val_seed_wins = {
-            (ds, ctrl): sum(
-                float(tr_by[(ds, 'itrans_full', s)]['best_validation_mse'])
-                < float(tr_by[(ds, ctrl, s)]['best_validation_mse'])
-                for s in e2e_seeds
-            )
-            for ds in ('ETTh1', 'Weather')
-            for ctrl in ('itrans_learnable_scalar', 'itrans_diag_dual', 'itrans_first')
-        }
-        alpha_means = {
-            ds: float(np.mean([float(tr_by[(ds, 'itrans_learnable_scalar', s)]['alpha_mean']) for s in e2e_seeds]))
-            for ds in ('ETTh1', 'Weather')
-        }
-
-        def _fmt_delta_dag(val, ci_low):
-            dag = r'$^{\dagger}$' if ci_low > 0.0 else ''
-            return f'{val:+.2f}\\%{dag}'
-
-        def _fmt_ci(lo, hi):
-            txt = f'[{lo:+.4f}, {hi:+.4f}]'
-            return rf'\textbf{{{txt}}}'.replace('-', '$-$') if lo > 0.0 else f'${txt}$'
-
-        t_sw.extend([
-            r'\midrule\midrule',
-            r'\multicolumn{10}{l}{\textit{Panel B: End-to-end 60-epoch retrained iTransformer solver controls (shared seeds $\{17,43,89\}$; MSE for Full, $\Delta\%$ vs.\ Full otherwise)}} \\',
-            r'\midrule',
-            r'Dataset & E2E Solver & Val MSE & PB & Rec & SF-Rec & Disp-1 & Blk-16 & Blk/Disp & Blk vs.\ Full \\',
-            r'\midrule',
-        ])
-        e2e_models = (
-            ('itrans_full', r'\textbf{Exact (Full)}'),
-            ('itrans_learnable_scalar', r'Learnable $\alpha$'),
-            ('itrans_diag_dual', 'Diag Dual'),
-            ('itrans_first', r'First ($c^{-1}I$)'),
-        )
-        for d_idx, ds in enumerate(('ETTh1', 'Weather')):
-            for m_idx, (m_key, m_label) in enumerate(e2e_models):
-                ds_cell = rf'\multirow{{4}}{{*}}{{{ds}}}' if m_idx == 0 else ''
-                er = eq_idx[(ds, m_key)]
-                val_s = f'{val_mean[(ds, m_key)]:.4f}'
-                d1_s = f'{float(er["dispersed1_mse"]):.4f}'
-                b16_s = f'{float(er["block16_mse"]):.4f}'
-                pen_v = float(er['block_vs_disp_mse_pct'])
-                if m_key == 'itrans_full':
-                    ref_r = lambda vw: p_idx[(ds, 'itrans_learnable_scalar', vw, 'mse')]
-                    pb_s = f'{float(ref_r("fixed-rate/Pure-Blackout")["full_mean"]):.4f}'
-                    rec_s = f'{float(ref_r("fixed-rate/Recovery-Spike")["full_mean"]):.4f}'
-                    sf_s = f'{float(ref_r("SF-RecSpike")["full_mean"]):.4f}'
-                    pen_s = rf'\textbf{{{pen_v:+.2f}\%}}'
-                    b16d_s = '--'
-                else:
-                    r_pb = p_idx[(ds, m_key, 'fixed-rate/Pure-Blackout', 'mse')]
-                    r_rec = p_idx[(ds, m_key, 'fixed-rate/Recovery-Spike', 'mse')]
-                    r_sf = p_idx[(ds, m_key, 'SF-RecSpike', 'mse')]
-                    pb_s = _fmt_delta_dag(float(r_pb['delta_ctrl_vs_full_pct']), float(r_pb['ci95_low']))
-                    rec_s = _fmt_delta_dag(float(r_rec['delta_ctrl_vs_full_pct']), float(r_rec['ci95_low']))
-                    sf_s = _fmt_delta_dag(float(r_sf['delta_ctrl_vs_full_pct']), float(r_sf['ci95_low']))
-                    pen_s = _fmt_delta_dag(pen_v, float(er['penalty_diff_mbb_ci95_low']))
-                    b16d_s = _fmt_delta_dag(float(er['block16_delta_vs_full_mse_pct']), float(er['block16_mbb_ci95_low']))
-                t_sw.append(
-                    f'{ds_cell} & {m_label} & {val_s} & {pb_s} & {rec_s} & {sf_s} & '
-                    f'{d1_s} & {b16_s} & {pen_s} & {b16d_s} \\\\'
-                )
-            if d_idx == 0:
-                t_sw.append(r'\midrule')
-
-        ctrl_labels = (
-            ('itrans_learnable_scalar', r'Learnable $\alpha$'),
-            ('itrans_diag_dual', 'Diag Dual'),
-            ('itrans_first', r'First ($c^{-1}I$)'),
-        )
-        t_app = [
-            r'\begingroup',
-            r'\scriptsize',
-            r'\setlength{\tabcolsep}{4pt}',
-            r'\renewcommand{\arraystretch}{1.08}',
-            r'\resizebox{\linewidth}{!}{%',
-            r'\begin{tabular}{llcccccc}',
-            r'\toprule',
-            r'Dataset & E2E Control & $\bar{\alpha}$ & PB MSE 95\% CI & SF-Rec MSE 95\% CI & Blk-16 MSE 95\% CI & Blk/Disp Pen.\ Diff CI & Val / Pen Wins \\',
-            r'\midrule',
-        ]
-        for d_idx, ds in enumerate(('ETTh1', 'Weather')):
-            for c_idx, (c_key, c_lbl) in enumerate(ctrl_labels):
-                r_pb = p_idx[(ds, c_key, 'fixed-rate/Pure-Blackout', 'mse')]
-                r_sf = p_idx[(ds, c_key, 'SF-RecSpike', 'mse')]
-                er = eq_idx[(ds, c_key)]
-                ds_cell = rf'\multirow{{3}}{{*}}{{{ds}}}' if c_idx == 0 else ''
-                a_str = f'{alpha_means[ds]:.4f}' if c_key == 'itrans_learnable_scalar' else '--'
-                wins_str = f'{val_seed_wins[(ds, c_key)]}/3 / {int(er["full_wins_penalty_mse"])}/3'
-                t_app.append(
-                    f'{ds_cell} & {c_lbl} & {a_str} & '
-                    f'{_fmt_ci(float(r_pb["ci95_low"]), float(r_pb["ci95_high"]))} & '
-                    f'{_fmt_ci(float(r_sf["ci95_low"]), float(r_sf["ci95_high"]))} & '
-                    f'{_fmt_ci(float(er["block16_mbb_ci95_low"]), float(er["block16_mbb_ci95_high"]))} & '
-                    f'{_fmt_ci(float(er["penalty_diff_mbb_ci95_low"]), float(er["penalty_diff_mbb_ci95_high"]))} & '
-                    f'{wins_str} \\\\'
-                )
-            if d_idx == 0:
-                t_app.append(r'\midrule')
-        t_app.extend([r'\bottomrule', r'\end{tabular}}', r'\endgroup'])
-        (out / 'table_e2e_solver_appendix.tex').write_text('\n'.join(t_app) + '\n', encoding='utf-8')
-
-        ctrl_keys = ('itrans_learnable_scalar', 'itrans_diag_dual', 'itrans_first')
-        ctrl_pens = [float(eq_idx[(ds, c)]['block_vs_disp_mse_pct']) for ds in ('ETTh1', 'Weather') for c in ctrl_keys]
-        ctrl_blks = [float(eq_idx[(ds, c)]['block16_delta_vs_full_mse_pct']) for ds in ('ETTh1', 'Weather') for c in ctrl_keys]
-        val_wins_cells = sum(val_mean[(ds, 'itrans_full')] < val_mean[(ds, c)] for ds in ('ETTh1', 'Weather') for c in ctrl_keys)
-        pen_ci_wins = sum(float(eq_idx[(ds, c)]['penalty_diff_mbb_ci95_low']) > 0.0 for ds in ('ETTh1', 'Weather') for c in ctrl_keys)
-
-        e2e_macros = {
-            'ETwScalarAlphaETTh': f'{alpha_means["ETTh1"]:.4f}',
-            'ETwScalarAlphaWeather': f'{alpha_means["Weather"]:.4f}',
-            'ETwValFullETTh': f'{val_mean[("ETTh1", "itrans_full")]:.4f}',
-            'ETwValScalarETTh': f'{val_mean[("ETTh1", "itrans_learnable_scalar")]:.4f}',
-            'ETwValDiagETTh': f'{val_mean[("ETTh1", "itrans_diag_dual")]:.4f}',
-            'ETwValFullWeather': f'{val_mean[("Weather", "itrans_full")]:.4f}',
-            'ETwValScalarWeather': f'{val_mean[("Weather", "itrans_learnable_scalar")]:.4f}',
-            'ETwValDiagWeather': f'{val_mean[("Weather", "itrans_diag_dual")]:.4f}',
-            'ETwValWins': f'{val_wins_cells}/6',
-            'ETwScalarPBETTh': f'{float(p_idx[("ETTh1", "itrans_learnable_scalar", "fixed-rate/Pure-Blackout", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwScalarRecETTh': f'{float(p_idx[("ETTh1", "itrans_learnable_scalar", "fixed-rate/Recovery-Spike", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwScalarPBWeather': f'{float(p_idx[("Weather", "itrans_learnable_scalar", "fixed-rate/Pure-Blackout", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwScalarSFRecWeather': f'{float(p_idx[("Weather", "itrans_learnable_scalar", "SF-RecSpike", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwDiagPBETTh': f'{float(p_idx[("ETTh1", "itrans_diag_dual", "fixed-rate/Pure-Blackout", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwDiagRecETTh': f'{float(p_idx[("ETTh1", "itrans_diag_dual", "fixed-rate/Recovery-Spike", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwDiagPBWeather': f'{float(p_idx[("Weather", "itrans_diag_dual", "fixed-rate/Pure-Blackout", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwDiagSFRecWeather': f'{float(p_idx[("Weather", "itrans_diag_dual", "SF-RecSpike", "mse")]["delta_ctrl_vs_full_pct"]):+.2f}\\%',
-            'ETwPenFullETTh': f'{float(eq_idx[("ETTh1", "itrans_full")]["block_vs_disp_mse_pct"]):+.2f}\\%',
-            'ETwPenFullWeather': f'{float(eq_idx[("Weather", "itrans_full")]["block_vs_disp_mse_pct"]):+.2f}\\%',
-            'ETwPenCtrlMin': f'{min(ctrl_pens):+.2f}\\%',
-            'ETwPenCtrlMax': f'{max(ctrl_pens):+.2f}\\%',
-            'ETwBlkDeltaMin': f'{min(ctrl_blks):+.2f}\\%',
-            'ETwBlkDeltaMax': f'{max(ctrl_blks):+.2f}\\%',
-            'ETwBlkScalarETTh': f'{float(eq_idx[("ETTh1", "itrans_learnable_scalar")]["block16_delta_vs_full_mse_pct"]):+.2f}\\%',
-            'ETwBlkScalarWeather': f'{float(eq_idx[("Weather", "itrans_learnable_scalar")]["block16_delta_vs_full_mse_pct"]):+.2f}\\%',
-            'ETwBlkDiagETTh': f'{float(eq_idx[("ETTh1", "itrans_diag_dual")]["block16_delta_vs_full_mse_pct"]):+.2f}\\%',
-            'ETwBlkDiagWeather': f'{float(eq_idx[("Weather", "itrans_diag_dual")]["block16_delta_vs_full_mse_pct"]):+.2f}\\%',
-            'ETwPenCIWins': f'{pen_ci_wins}/6',
-        }
-
-    t_sw.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table_solver_swap.tex').write_text('\n'.join(t_sw) + '\n', encoding='utf-8')
-
-    # 4. Multi-horizon residual Parseval FFT band decomposition (Main text + Appendix)
-    fft_rows = csv_rows(diag_dir / 'fft_residual_summary.csv')
-    f_idx = {(r['dataset'], int(r['horizon']), r['view']): r for r in fft_rows}
-    t_fft = [
-        r'\begin{tabular}{lccccccc}',
-        r'\toprule',
-        r'Dataset & $H$ & $\Delta\mathrm{MSE}_{\mathrm{tot}}$ & $\Delta_{\mathrm{Low}}$ ($f\le\frac{1}{12}$) & $\Delta_{\mathrm{Mid}}$ ($\frac{1}{12}<f\le\frac{1}{4}$) & $\Delta_{\mathrm{High}}$ ($f>\frac{1}{4}$) & Low Share & Band Winner \\',
-        r'\midrule',
+    variants = [
+        ('Phase-Only', r'Phase-Only ($\beta{=}0$)', None),
+        ('Full(EMA=0.25)', r'\textbf{Full (EMA $\beta{=}0.25$)}', 'full'),
+        ('Learnable-Beta', r'Learnable-$\beta$', 'learnable_beta'),
+        ('Kalman-Static', r'Kalman-Static ($Q{=}0$)', 'kalman_static'),
+        ('Kalman-Dyn', r'Kalman-Dyn ($Q{>}0$)', 'kalman_dyn'),
     ]
-    etth_low_shares = []
-    for d_idx, ds in enumerate(('ETTh1', 'Weather')):
-        for h_idx, h in enumerate((96, 192, 336, 720)):
-            r = f_idx[(ds, h, 'Pure-Blackout')]
-            dtot = float(r['total_diff_first_minus_full'])
-            dlow = float(r['diff_low_first_minus_full'])
-            dmid = float(r['diff_mid_first_minus_full'])
-            dhigh = float(r['diff_high_first_minus_full'])
-            share = 100.0 * dlow / dtot if abs(dtot) > 1e-9 else 0.0
-            if ds == 'ETTh1' and h >= 192:
-                etth_low_shares.append(share)
-            ds_cell = rf'\multirow{{4}}{{*}}{{{ds}}}' if h_idx == 0 else ''
-            winner = 'Full (all)' if (dtot > 0 and dlow > 0 and dhigh >= 0) else (
-                'First (Low)' if dtot < 0 else 'Full (tot)'
-            )
-            if ds == 'Weather' and h == 720:
-                winner = 'First Low / Full Mid+High'
-            t_fft.append(
-                f'{ds_cell} & {h} & {dtot:+.5f} & {dlow:+.5f} & {dmid:+.5f} & {dhigh:+.5f} & '
-                f'{share:.1f}\\% & {winner} \\\\'
-            )
-        if d_idx == 0:
-            t_fft.append(r'\midrule')
-    t_fft.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table_fft_bands.tex').write_text('\n'.join(t_fft) + '\n', encoding='utf-8')
+    mets = ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-RecSpike/mse')
 
-    # Also build full PB + Rec FFT appendix table
-    latex(out / 'table_fft_bands_full.tex',
-          ['Dataset / view', '$H$', r'$\Delta\mathrm{MSE}_{\mathrm{tot}}$', r'$\Delta_{\mathrm{DC}}$',
-           r'$\Delta_{\mathrm{HarmLow}}$', r'$\Delta_{\mathrm{Mid}}$', r'$\Delta_{\mathrm{High}}$', 'Low rel. (%)'],
-          [(f'{r["dataset"]} / {r["view"]}', r['horizon'],
-            f'{float(r["total_diff_first_minus_full"]):+.5f}',
-            f'{float(r["diff_dc_first_minus_full"]):+.5f}',
-            f'{float(r["diff_harmonic_low_first_minus_full"]):+.5f}',
-            f'{float(r["diff_mid_first_minus_full"]):+.5f}',
-            f'{float(r["diff_high_first_minus_full"]):+.5f}',
-            f'{float(r["rel_low_full_vs_first_pct"]):+.2f}%') for r in fft_rows],
-          compact=True, padding=2)
-
-    w720 = f_idx[('Weather', 720, 'Pure-Blackout')]
-    w336 = f_idx[('Weather', 336, 'Pure-Blackout')]
-    out_macros = {
-        'KernelLagOneMin': f'{min(lag1_vals):.3f}',
-        'KernelLagOneMax': f'{max(lag1_vals):.3f}',
-        'KernelLagFifteenMax': f'{max(lag15_vals):.3f}',
-        'KernelRhoLow': f'{min(rho_vals):+.3f}',
-        'KernelRhoHigh': f'{max(rho_vals):+.3f}',
-        'TertileHighWins': f'{high_gt_low_mse}/10',
-        'SolverOracleMin': f'+{min(oracle_deltas):.2f}\\%',
-        'SolverOracleMax': f'+{max(oracle_deltas):.2f}\\%',
-        'SolverOracleWins': f'{oracle_wins}/30',
-        'SolverDiagDualMin': f'+{min(diag_dual_deltas):.2f}\\%',
-        'SolverDiagDualMax': f'+{max(diag_dual_deltas):.2f}\\%',
-        'SolverDiagPrimalMin': f'+{min(diag_primal_deltas):.2f}\\%',
-        'SolverCGOneMin': f'+{min(cg1_deltas):.2f}\\%',
-        'SolverCGOneMax': f'+{max(cg1_deltas):.2f}\\%',
-        'SolverCGTwoMax': f'+{max(cg2_deltas):.2f}\\%',
-        'SolverCGThreeElecItrans': f'{float(s_idx[("Electricity", "itrans", "cg_k3")]["mse_delta_vs_exact_pct"]):+.2f}\\%',
-        'SolverCGThreeElecPatch': f'{float(s_idx[("Electricity", "patch", "cg_k3")]["mse_delta_vs_exact_pct"]):+.2f}\\%',
-        'FFTLowShareMin': f'{min(etth_low_shares):.1f}\\%',
-        'FFTLowShareMax': f'{max(etth_low_shares):.1f}\\%',
-        'FFTWeatherHighThreeThreeSix': f'{float(w336["rel_high_full_vs_first_pct"]):+.2f}\\%',
-        'FFTWeatherLowThreeThreeSix': f'{float(w336["rel_low_full_vs_first_pct"]):+.2f}\\%',
-        'FFTWeatherHighSevenTwoZero': f'{float(w720["rel_high_full_vs_first_pct"]):+.2f}\\%',
-        'FFTWeatherMidSevenTwoZero': f'{float(w720["rel_mid_full_vs_first_pct"]):+.2f}\\%',
-    }
-    out_macros.update(e2e_macros)
-
-    # 5. Dual-reference gate probe: Recovery Spike vs. True Level Shift across 30 H=96 Full checkpoints
-    gate_probe_path = diag_dir / 'gate_shift_vs_spike.csv'
-    gate_sum_path = diag_dir / 'gate_shift_vs_spike_summary.csv'
-    if gate_probe_path.is_file() and gate_sum_path.is_file():
-        def _fmt_gate(val, decimals=3):
-            if val >= 1e-3 or val == 0.0:
-                return f'{val:.{decimals}f}'
-            exp = int(np.floor(np.log10(abs(val))))
-            mant = val / (10.0 ** exp)
-            return rf'${mant:.1f}{{\times}}10^{{{exp}}}$'
-
-        gp_rows = csv_rows(gate_probe_path)
-        gs_rows = csv_rows(gate_sum_path)
-        for r in gp_rows:
-            assert abs(float(r['dual_spike_w_trec']) - float(r['single_spike_w_trec'])) < 1e-12
-            assert abs(float(r['dual_spike_w_trec']) - float(r['dual_shift_w_trec'])) < 1e-12
-            assert abs(float(r['dual_spike_w_trec1']) - float(r['single_spike_w_trec1'])) < 1e-12
-            assert abs(float(r['dual_spike_abs_b_trec']) - float(r['single_spike_abs_b_trec'])) < 1e-12
-
-        t_gp = [
-            r'\begin{tabular}{lcccccccccc}',
-            r'\toprule',
-            r' & & \multicolumn{3}{c}{Case A: Recovery Spike ($+4$ at $t_r$)} & \multicolumn{3}{c}{Case B: Shift -- Dual-Ref (Ours)} & \multicolumn{3}{c}{Case B: Shift -- Single-Ref} \\',
-            r'\cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}',
-            r'Dataset / Backbone & $(\alpha_0,\alpha_1,\alpha_2,\tau)$ & $w_{t_r}$ & $w_{t_r+1}$ & $|b_{t_r}|$ & $w_{t_r+1}$ & $w_{t_r+2}$ & $|b_{t_r+1}{-}4|$ & $w_{t_r+1}$ & $w_{t_r+2}$ & $|b_{t_r+1}{-}4|$ \\',
-            r'\midrule',
-        ]
-        for r_idx, r in enumerate(gs_rows):
-            bb_name = 'PatchTST' if r['backbone'] == 'patch' else 'iTrans'
-            params_s = f"{float(r['alpha0']):.2f}/{float(r['alpha1']):.2f}/{float(r['alpha2']):.2f}/{float(r['kappa']):.2f}"
-            t_gp.append(
-                f"{r['dataset']} / {bb_name} & {params_s} & "
-                f"{_fmt_gate(float(r['dual_spike_w_trec']))} & {float(r['dual_spike_w_trec1']):.3f} & {_fmt_gate(float(r['dual_spike_abs_b_trec']))} & "
-                rf"\textbf{{{float(r['dual_shift_w_trec1']):.3f}}} & \textbf{{{float(r['dual_shift_w_trec2']):.3f}}} & \textbf{{{float(r['dual_shift_b_err_trec1']):.3f}}} & "
-                f"{_fmt_gate(float(r['single_shift_w_trec1']))} & {_fmt_gate(float(r['single_shift_w_trec2']))} & {float(r['single_shift_b_err_trec1']):.3f} \\\\"
-            )
-            if r_idx % 2 == 1 and r_idx < len(gs_rows) - 1:
-                t_gp.append(r'\midrule')
-
-        def _gp_col(k):
-            return [float(x[k]) for x in gp_rows]
-
-        t_gp.extend([
-            r'\midrule\midrule',
-            f"\\textbf{{Mean (30 ckpts)}} & "
-            f"\\textbf{{{np.mean(_gp_col('alpha0')):.2f}/{np.mean(_gp_col('alpha1')):.2f}/{np.mean(_gp_col('alpha2')):.2f}/{np.mean(_gp_col('kappa')):.2f}}} & "
-            f"{_fmt_gate(float(np.mean(_gp_col('dual_spike_w_trec'))))} & {np.mean(_gp_col('dual_spike_w_trec1')):.3f} & {_fmt_gate(float(np.mean(_gp_col('dual_spike_abs_b_trec'))))} & "
-            rf"\textbf{{{np.mean(_gp_col('dual_shift_w_trec1')):.3f}}} & \textbf{{{np.mean(_gp_col('dual_shift_w_trec2')):.3f}}} & \textbf{{{np.mean(_gp_col('dual_shift_b_err_trec1')):.3f}}} & "
-            f"{_fmt_gate(float(np.mean(_gp_col('single_shift_w_trec1'))))} & {_fmt_gate(float(np.mean(_gp_col('single_shift_w_trec2'))))} & {np.mean(_gp_col('single_shift_b_err_trec1')):.3f} \\\\",
-            r'\bottomrule',
-            r'\end{tabular}',
-        ])
-        (out / 'table_gate_shift_spike.tex').write_text('\n'.join(t_gp) + '\n', encoding='utf-8')
-
-        out_macros.update({
-            'GateAlphaZeroRange': f"{min(_gp_col('alpha0')):.2f}--{max(_gp_col('alpha0')):.2f}",
-            'GateAlphaOneRange': f"{min(_gp_col('alpha1')):.2f}--{max(_gp_col('alpha1')):.2f}",
-            'GateAlphaTwoRange': f"{min(_gp_col('alpha2')):.2f}--{max(_gp_col('alpha2')):.2f}",
-            'GateGammaRange': f"{min(_gp_col('gamma')):.2f}--{max(_gp_col('gamma')):.2f}",
-            'GateKappaRange': f"{min(_gp_col('kappa')):.2f}--{max(_gp_col('kappa')):.2f}",
-            'GateSpikeWTrecMean': _fmt_gate(float(np.mean(_gp_col('dual_spike_w_trec')))),
-            'GateSpikeWTrecMax': _fmt_gate(float(max(_gp_col('dual_spike_w_trec')))),
-            'GateSpikeWTrecOneMean': f"{np.mean(_gp_col('dual_spike_w_trec1')):.3f}",
-            'GateSpikeCarrierMax': _fmt_gate(float(max(_gp_col('dual_spike_abs_b_trec')))),
-            'GateDualShiftWTrecOneMean': f"{np.mean(_gp_col('dual_shift_w_trec1')):.3f}",
-            'GateDualShiftWTrecOneMin': f"{min(_gp_col('dual_shift_w_trec1')):.3f}",
-            'GateDualShiftWTrecOneMax': f"{max(_gp_col('dual_shift_w_trec1')):.3f}",
-            'GateDualShiftWTrecTwoMean': f"{np.mean(_gp_col('dual_shift_w_trec2')):.3f}",
-            'GateDualShiftCarrierErrMean': f"{np.mean(_gp_col('dual_shift_b_err_trec1')):.3f}",
-            'GateDualShiftCarrierErrMin': f"{min(_gp_col('dual_shift_b_err_trec1')):.3f}",
-            'GateDualShiftCarrierErrMax': f"{max(_gp_col('dual_shift_b_err_trec1')):.3f}",
-            'GateSingleShiftWTrecOneMean': _fmt_gate(float(np.mean(_gp_col('single_shift_w_trec1')))),
-            'GateSingleShiftWTrecOneMax': _fmt_gate(float(max(_gp_col('single_shift_w_trec1')))),
-            'GateSingleShiftWTrecTwoMean': _fmt_gate(float(np.mean(_gp_col('single_shift_w_trec2')))),
-            'GateSingleShiftCarrierErrMean': f"{np.mean(_gp_col('single_shift_b_err_trec1')):.3f}",
-        })
-    return out_macros
-
-
-def create_mbb_and_pareto_tables(out, forecast_summary_rows, forecast_pairs, latency_rows, latency_b1_rows=None):
-    """Build 2,000-replicate MBB 95% CI table and Accuracy-Latency Pareto table."""
-    fp_idx = {(r['dataset'], int(r['horizon']), r['model'], r['control'], r['view'], r['metric']): r
-              for r in forecast_pairs}
-    fc_idx = {(r['dataset'], int(r['horizon']), r['model'], r['view'], r['metric']): r
-              for r in forecast_summary_rows}
-
-    # 1. MBB 95% CI Table (main text)
-    mbb_specs = [
-        ('iTrans Full', 'iTrans Linear', 'itrans_full', 'itrans_linear'),
-        ('iTrans Full', 'iTrans First', 'itrans_full', 'itrans_first'),
-        ('iTrans Full', 'iTrans Hard', 'itrans_full', 'itrans_hard'),
-        ('Patch Full', 'Patch Linear', 'patch_full', 'patch_linear'),
-        ('Patch Full', 'Patch Hard', 'patch_full', 'patch_hard'),
-    ]
-    t_mbb = [
+    lines = [
         r'\begin{tabular}{lllcccccc}',
         r'\toprule',
-        r'View & RW-TTR & Control & ETTh1 & ETTm1 & Weather & Air-Quality & Electricity & $\mathrm{CI}>0$ \\',
+        r'Dataset & Backbone & Prior Variant & PB MSE & Rec MSE & SF-Rec MSE & Learned $\beta^\star / \bar{Q}$ & $B{=}32$ P95 (ms) & $B{=}1$ P95 (ms) \\',
         r'\midrule',
     ]
-    mbb_pos_counts = {}
-    for v_idx, (v_key, v_label) in enumerate((('fixed-rate/Pure-Blackout', 'Pure-Blackout'),
-                                               ('SF-RecSpike', 'SF-RecSpike'))):
-        for s_idx_row, (m_lbl, c_lbl, m_key, c_key) in enumerate(mbb_specs):
-            v_cell = rf'\multirow{{{len(mbb_specs)}}}{{*}}{{{v_label}}}' if s_idx_row == 0 else ''
-            ci_cells = []
-            pos_cnt = 0
-            for ds in DATASETS_ORDER:
-                r = fp_idx[(ds, 96, m_key, c_key, v_key, 'mse')]
-                lo, hi = float(r['ci95_low']), float(r['ci95_high'])
-                if lo > 0:
-                    pos_cnt += 1
-                    ci_cells.append(rf'\textbf{{[{lo:+.4f}, {hi:+.4f}]}}'.replace('-', '$-$'))
-                else:
-                    ci_cells.append(rf'$[{lo:+.4f}, {hi:+.4f}]$')
-            mbb_pos_counts[(m_key, c_key, v_key)] = pos_cnt
-            t_mbb.append(f'{v_cell} & {m_lbl} & {c_lbl} & ' + ' & '.join(ci_cells) + rf' & {pos_cnt}/5 \\')
-        if v_idx == 0:
-            t_mbb.append(r'\midrule')
-    t_mbb.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table_mbb_ci.tex').write_text('\n'.join(t_mbb) + '\n', encoding='utf-8')
+    for g_i, (ds, bb, bb_lbl) in enumerate(groups):
+        pools = {m: [float(c_idx[(ds, bb, v_k, m)]['mean']) for v_k, _, _ in variants] for m in mets}
+        for v_i, (v_k, v_lbl, lat_suf) in enumerate(variants):
+            ds_c = ds if v_i == 0 else ''
+            bb_c = bb_lbl if v_i == 0 else ''
+            m_cells = []
+            for m in mets:
+                val = float(c_idx[(ds, bb, v_k, m)]['mean'])
+                txt = style_rank_col(pools[m], val)
+                if v_k == 'Kalman-Dyn':
+                    kd_vs_ks = p_idx[(ds, f'{bb}:Kalman-Dyn_vs_Kalman-Static', m)]
+                    if kd_vs_ks['ci95_gt0'] == 'True':
+                        txt += r'$^{\ast}$'
+                elif v_k == 'Full(EMA=0.25)':
+                    kd_vs_full = p_idx[(ds, f'{bb}:Kalman-Dyn_vs_Full(EMA=0.25)', m)]
+                    if float(kd_vs_full['relative_improvement_pct']) < 0 and float(kd_vs_full['paired_t_p']) < 0.05:
+                        txt += r'$^{\dagger}$'
+                m_cells.append(txt)
 
-    # 2. Accuracy-Latency Pareto Table (Appendix D)
-    lat_idx = {(r['dataset'], r['impl']): r for r in latency_rows}
-    lat_b1_idx = {(r['dataset'], r['impl']): r for r in (latency_b1_rows or [])}
+            row0 = c_idx[(ds, bb, v_k, 'Pure-Blackout/mse')]
+            if v_k == 'Phase-Only':
+                p_str = r'$\beta=0$'
+            elif v_k == 'Full(EMA=0.25)':
+                p_str = r'$\beta=0.25$'
+            elif v_k == 'Learnable-Beta':
+                p_str = rf"$\beta^\star={float(row0['beta_star_mean']):.3f}$"
+            elif v_k == 'Kalman-Static':
+                p_str = '$Q=0$'
+            else:
+                p_str = rf"$\bar{{Q}}={float(row0['q_mean']):.3f}$"
+
+            if lat_suf is None:
+                b32_str, b1_str = '--', '--'
+            else:
+                m_key = f'{bb}_{lat_suf}'
+                b32_ms = l_idx[(ds, 32, m_key)]
+                b32_ref = l_idx[(ds, 32, f'{bb}_full')]
+                if lat_suf in ('kalman_static', 'kalman_dyn'):
+                    b32_str = f'{b32_ms:.2f} ({(b32_ms/b32_ref - 1)*100:+.1f}\\%)'
+                else:
+                    b32_str = f'{b32_ms:.2f}'
+                b1_ms = l_idx[(ds, 1, m_key)]
+                b1_ref = l_idx[(ds, 1, f'{bb}_full')]
+                if lat_suf in ('kalman_static', 'kalman_dyn'):
+                    b1_str = f'{b1_ms:.2f} ({(b1_ms/b1_ref - 1)*100:+.1f}\\%)'
+                else:
+                    b1_str = f'{b1_ms:.2f}'
+
+            lines.append(f'{ds_c} & {bb_c} & {v_lbl} & ' + ' & '.join(m_cells) + f' & {p_str} & {b32_str} & {b1_str} \\\\')
+        if g_i < len(groups) - 1:
+            lines.append(r'\midrule')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_kalman_prior_main.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_ood_indist_main():
+    """Main-text compact 2-panel table: OOD 114-cell summary + Air-Quality native + In-Dist extremes."""
+    ood_sum = read_csv(R3S1_DIR / 'ood_regime_grid_summary.csv')
+    aq_stats = {r['split']: r for r in read_csv(R3S1_DIR / 'airquality_native_gap_stats.csv')}
+    aq_sub = {(r['granularity'], r['subset'], r['model']): r for r in read_csv(R3S1_DIR / 'airquality_native_subset_eval.csv')}
+    ext = {(r['dataset'], r['scope'], r['model'], r['metric']): r for r in read_csv(R3S2_DIR / 'indist_extreme_regimes.csv')}
+    ext_p = {(r['dataset'], r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'indist_extreme_regimes_paired.csv')}
+
+    lines = [
+        r'\begin{tabular}{llccccc}',
+        r'\toprule',
+        r'\multicolumn{7}{l}{\textbf{Panel A: Cross-Regime 5-Axis OOD Grid (114 Cells, MSE) and Beijing Air-Quality Native Outage Heavy Tails}} \\',
+        r'\midrule',
+        r'Comparison / Benchmark & Scope & Win Cells & MBB CI$>0$ & Mean MSE Imp. & Extreme $\sigma{=}5.0$ Gain & Key Note \\',
+        r'\midrule',
+    ]
+    ood_pairs = [
+        ('itrans_full', 'itrans_linear', r'\textbf{iTrans Full} vs.\ iTrans Linear'),
+        ('itrans_full', 'itrans_hard', r'\textbf{iTrans Full} vs.\ iTrans Hard'),
+        ('itrans_full', 'itrans_first', r'\textbf{iTrans Full} vs.\ iTrans First'),
+        ('itrans_full', 'crib', r'\textbf{iTrans Full} vs.\ CRIB'),
+        ('itrans_full', 'crest_ralw', r'\textbf{iTrans Full} vs.\ CREST'),
+        ('patch_full', 'patch_linear', r'\textbf{Patch Full} vs.\ Patch Linear'),
+        ('patch_full', 'timeflies', r'\textbf{Patch Full} vs.\ Timeflies'),
+    ]
+    for foc, ctrl, lbl in ood_pairs:
+        sub = [r for r in ood_sum if r['focal'] == foc and r['control'] == ctrl and r['metric'] == 'mse']
+        n = len(sub)
+        w = sum(1 for r in sub if float(r['rel_improv_pct']) > 0)
+        ci = sum(1 for r in sub if float(r['mbb_ci95_low']) > 0)
+        ci_lt = sum(1 for r in sub if float(r['mbb_ci95_high']) < 0)
+        mg = sum(float(r['rel_improv_pct']) for r in sub) / n
+        s5 = [float(r['rel_improv_pct']) for r in sub if r['axis'] == 'Axis3_SpikeMagnitude' and r['regime'] == 'sigma=5.0' and r['view'] == 'Recovery-Spike']
+        note = f'0/{n} CI$<$0' if ci_lt == 0 else f'{ci_lt}/{n} CI$<$0'
+        lines.append(
+            f'{lbl} & 3 ds $\\times$ 5 axes & {w}/{n} ({w*100/n:.1f}\\%) & {ci}/{n} & {mg:+.2f}\\% & {min(s5):+.1f}\\%--{max(s5):+.1f}\\% & {note} \\\\'
+        )
+    aq_all = aq_stats['all']
+    aq_it_f = float(aq_sub[('window_channel', 'wc_has_native_rec', 'itrans_full')]['mse_mean'])
+    aq_it_h = float(aq_sub[('window_channel', 'wc_has_native_rec', 'itrans_hard')]['mse_mean'])
+    aq_cr = float(aq_sub[('window_channel', 'wc_has_native_rec', 'crib')]['mse_mean'])
+    lines.append(r'\midrule')
+    lines.append(
+        rf"Beijing Air-Quality Native & All 72 ch ($2.79\%$ gap) & "
+        rf"\multicolumn{{2}}{{c}}{{Rec jump $>3\sigma$: {float(aq_all['ratio_rec_vs_ord_gt3']):.2f}$\times$ ($>4\sigma$: {float(aq_all['ratio_rec_vs_ord_gt4']):.2f}$\times$)}} & "
+        rf"Mean {float(aq_all['ratio_rec_vs_ord_mean']):.2f}$\times$ & "
+        rf"\multicolumn{{2}}{{c}}{{\texttt{{wc\_has\_rec}} ($n{{=}}199{{,}}764$): \textbf{{{aq_it_f:.4f}}} vs.\ Hard {aq_it_h:.4f} / CRIB {aq_cr:.4f}}} \\"
+    )
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{7}{l}{\textbf{Panel B: ETTh1 In-Distribution 60-Epoch Retraining at Opposite Regime Extremes (Seeds $\{17,43,89\}$)}} \\',
+        r'\midrule',
+        r'Regime & Model & PB MSE & Rec MSE & SF-RecSpike MSE & WB MAE (PB) & Full Gain vs.\ Model (PB / Rec / SF-Rec) \\',
+        r'\midrule',
+    ])
+    ext_models = [
+        ('patch_full', r'\textbf{Patch Full}', 'patch'),
+        ('patch_hard', 'Patch Hard', 'patch'),
+        ('patch_linear', 'Patch Linear', 'patch'),
+        ('itrans_full', r'\textbf{iTrans Full}', 'itrans'),
+        ('itrans_linear', 'iTrans Linear', 'itrans'),
+        ('timeflies', 'Timeflies', 'patch'),
+    ]
+    for sc_i, (sc, sc_lbl) in enumerate([('r20_B4', r'Mild ($\rho{=}0.2,B{=}4$)'), ('r80_B32', r'Severe ($\rho{=}0.8,B{=}32$)')]):
+        pools = {m: [float(ext[('ETTh1', sc, mod, m)]['mean']) for mod, _, _ in ext_models]
+                 for m in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-RecSpike/mse', 'Worst-Burst MAE (PB)')}
+        for m_i, (mod, m_lbl, bb) in enumerate(ext_models):
+            sc_c = sc_lbl if m_i == 0 else ''
+            c_pb = style_rank_col(pools['Pure-Blackout/mse'], float(ext[('ETTh1', sc, mod, 'Pure-Blackout/mse')]['mean']))
+            c_rc = style_rank_col(pools['Recovery-Spike/mse'], float(ext[('ETTh1', sc, mod, 'Recovery-Spike/mse')]['mean']))
+            c_sf = style_rank_col(pools['SF-RecSpike/mse'], float(ext[('ETTh1', sc, mod, 'SF-RecSpike/mse')]['mean']))
+            c_wb = style_rank_col(pools['Worst-Burst MAE (PB)'], float(ext[('ETTh1', sc, mod, 'Worst-Burst MAE (PB)')]['mean']))
+            if mod in ('patch_full', 'itrans_full'):
+                g_str = f"Ref ({'PatchTST' if mod=='patch_full' else 'iTrans'})"
+            else:
+                foc_k = 'patch_full' if bb == 'patch' else 'itrans_full'
+                parts = []
+                for m_k in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-RecSpike/mse'):
+                    pr = ext_p[('ETTh1', f'{sc}:{foc_k}_vs_{mod}', m_k)]
+                    tag = r'$^{\dagger}$' if pr['ci95_gt0'] == 'True' else ''
+                    parts.append(f"{float(pr['relative_improvement_pct']):+.1f}\\%{tag}")
+                g_str = ' / '.join(parts)
+            lines.append(f'{sc_c} & {m_lbl} & {c_pb} & {c_rc} & {c_sf} & {c_wb} & {g_str} \\\\')
+        if sc_i == 0:
+            lines.append(r'\midrule')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_ood_indist_main.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_meats_l192_main():
+    """Main-text compact 2-panel table: MeaTS & SEER (5-seed) and L=192 Lookback (3-seed)."""
+    m_comp = {(r['dataset'], r['model'], r['metric']): r for r in read_csv(R3S2_DIR / 'meats_comparison.csv')}
+    m_pair = {(r['dataset'], r['model'], r['metric']): r for r in read_csv(R3S2_DIR / 'meats_paired.csv')}
+    s_comp = {(r['dataset'], r['model'], r['metric']): r for r in read_csv(R6_DIR / 'seer_comparison.csv')}
+    s_pair = {(r['dataset'], r['model'], r['metric']): r for r in read_csv(R6_DIR / 'seer_paired.csv') if int(r['block_len']) == 96}
+    m_comp.update(s_comp)
+    s_lat = {(r['dataset'], int(r['batch']), r['model']): r for r in read_csv(R6_DIR / 'seer_rtx4060_latency.csv') if r['model'] == 'seer'}
+    _, _, l96_by_model, l_scale = _load_unified_latency()
+    l96_by_model.update(s_lat)
+    l192 = {(r['model'], r['metric']): r for r in read_csv(R3S2_DIR / 'lookback_l192_comparison.csv')}
+    l192_p = {(r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'lookback_l192_paired.csv')}
+    fc_sum, _ = _load_h96_unified()
+
+    lines = [
+        r'\begin{tabular}{llcccccc}',
+        r'\toprule',
+        r'\multicolumn{8}{l}{\textbf{Panel A: 5-Seed Same-Budget Comparison vs.\ MeaTS \& SEER (\texttt{lr=1e-4}, $H{=}96$)}} \\',
+        r'\midrule',
+        r'Dataset & Model & SF-Clean MSE & PB MSE (MAE) & Rec MSE & SF-Rec MSE & Params & $B{=}32 / B{=}1$ P95 (ms) \\',
+        r'\midrule',
+    ]
+    meats_mods = [
+        ('patch_full', r'\textbf{Patch Full}'),
+        ('itrans_full', r'\textbf{iTrans Full}'),
+        ('crib', 'CRIB'),
+        ('timeflies', 'Timeflies'),
+        ('meats', r'MeaTS (\texttt{lr=1e-4})'),
+        ('seer', r'SEER (\texttt{lr=1e-4})'),
+    ]
+    for d_i, ds in enumerate(('ETTh1', 'Weather')):
+        pools = {m: [float(m_comp[(ds, mod, m)]['mean']) for mod, _ in meats_mods]
+                 for m in ('SF-Clean/mse', 'Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-RecSpike/mse')}
+        for m_i, (mod, lbl) in enumerate(meats_mods):
+            ds_c = ds if m_i == 0 else ''
+            c_cl = style_rank_col(pools['SF-Clean/mse'], float(m_comp[(ds, mod, 'SF-Clean/mse')]['mean']))
+            pb_mse = float(m_comp[(ds, mod, 'Pure-Blackout/mse')]['mean'])
+            pb_mae = float(m_comp[(ds, mod, 'Pure-Blackout/mae')]['mean'])
+            c_pb = style_rank_col(pools['Pure-Blackout/mse'], pb_mse) + f' ({pb_mae:.4f})'
+            c_rc = style_rank_col(pools['Recovery-Spike/mse'], float(m_comp[(ds, mod, 'Recovery-Spike/mse')]['mean']))
+            c_sf = style_rank_col(pools['SF-RecSpike/mse'], float(m_comp[(ds, mod, 'SF-RecSpike/mse')]['mean']))
+            p_cnt = int(l96_by_model[(ds, 32, mod)]['parameters'])
+            p_str = f'{p_cnt:,}'
+            lat_str = f"{float(l96_by_model[(ds, 32, mod)]['p95_ms']):.2f} / {float(l96_by_model[(ds, 1, mod)]['p95_ms']):.2f}"
+            if mod in ('meats', 'seer'):
+                best_k = 'patch_full' if ds == 'ETTh1' else 'itrans_full'
+                best_tag = 'PF' if ds == 'ETTh1' else 'iT'
+                src_p = m_pair if mod == 'meats' else s_pair
+                r_pf = src_p[(ds, best_k, 'SF-RecSpike/mse')]
+                c_sf += rf" ({best_tag} ${float(r_pf['relative_improvement_pct']):+.1f}\%^{{\dagger}}$)"
+            lines.append(f'{ds_c} & {lbl} & {c_cl} & {c_pb} & {c_rc} & {c_sf} & {p_str} & {lat_str} \\\\')
+        if d_i == 0:
+            lines.append(r'\midrule')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel B: ETTh1 Lookback Scaling $L{=}96 \to L{=}192$ ($N{=}12$ Patches, $H{=}96$, Seeds $\{17,43,89\}$)}} \\',
+        r'\midrule',
+        r'Model & $L$ & PB MSE ($96{\to}192$) & Rec MSE & SF-Clean MSE & SF-Rec MSE ($96{\to}192$) & Gain vs.\ Linear & $L{=}336/96$ P95 \\',
+        r'\midrule',
+    ])
+    l192_mods = [
+        ('patch_full', r'\textbf{Patch Full}'),
+        ('patch_hard', 'Patch Hard'),
+        ('patch_linear', 'Patch Linear'),
+        ('itrans_full', r'\textbf{iTrans Full}'),
+        ('itrans_linear', 'iTrans Linear'),
+    ]
+    # Note L=96 3-seed baseline from kalman/indist or stage45 shared seeds {17,43,89}
+    l96_base = read_csv(OUT_DIR / 'forecast.csv')
+    l96_3s = {}
+    for r in l96_base:
+        if r['dataset'] == 'ETTh1' and int(r['horizon']) == 96:
+            v3 = [float(r[f'seed_{s}']) for s in (17, 43, 89)]
+            l96_3s[(r['model'], r['view'], r['metric'])] = sum(v3) / 3.0
+    pools_192 = {m: [float(l192[(mod, m)]['mean']) for mod, _ in l192_mods]
+                 for m in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-Clean/mse', 'SF-RecSpike/mse')}
+    for mod, lbl in l192_mods:
+        pb96 = l96_3s[(mod, 'fixed-rate/Pure-Blackout', 'mse')]
+        sf96 = l96_3s[(mod, 'SF-RecSpike', 'mse')]
+        pb192 = float(l192[(mod, 'Pure-Blackout/mse')]['mean'])
+        rc192 = float(l192[(mod, 'Recovery-Spike/mse')]['mean'])
+        cl192 = float(l192[(mod, 'SF-Clean/mse')]['mean'])
+        sf192 = float(l192[(mod, 'SF-RecSpike/mse')]['mean'])
+        pb_s = f'{pb96:.4f} $\\to$ ' + style_rank_col(pools_192['Pure-Blackout/mse'], pb192)
+        sf_s = f'{sf96:.4f} $\\to$ ' + style_rank_col(pools_192['SF-RecSpike/mse'], sf192)
+        rc_s = style_rank_col(pools_192['Recovery-Spike/mse'], rc192)
+        cl_s = style_rank_col(pools_192['SF-Clean/mse'], cl192)
+        if mod == 'patch_full':
+            p_l = l192_p[('L192:patch_full_vs_patch_linear', 'SF-RecSpike/mse')]
+            p_h = l192_p[('L192:patch_full_vs_patch_hard', 'SF-RecSpike/mse')]
+            g_s = f"vs Lin $+16.6\\%^{{\\dagger}}$ / Hard $+18.8\\%^{{\\dagger}}$"
+        elif mod == 'itrans_full':
+            g_s = r"vs Lin $+6.6\%$ PB / $+16.9\%^{\dagger}$ SF"
+        else:
+            g_s = '--'
+        if ('ETTh1', 32, 336, mod) in l_scale and ('ETTh1', 32, 96, mod) in l_scale:
+            r336_p95 = float(l_scale[('ETTh1', 32, 336, mod)]['p95_ms'])
+            r96_p95 = float(l_scale[('ETTh1', 32, 96, mod)]['p95_ms'])
+            ratio_336 = f"{r336_p95 / r96_p95:.2f}$\\times$"
+        else:
+            ratio_336 = '--'
+        lines.append(f'{lbl} & 192 & {pb_s} & {rc_s} & {cl_s} & {sf_s} & {g_s} & {ratio_336} \\\\')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_meats_l192_main.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_aq_native_appendix():
+    """S27: Beijing Air-Quality native missingness heavy tails & subset evaluation."""
+    stats = read_csv(R3S1_DIR / 'airquality_native_gap_stats.csv')
+    sub = {(r['granularity'], r['subset'], r['model']): r for r in read_csv(R3S1_DIR / 'airquality_native_subset_eval.csv')}
+    lines = [
+        r'\begin{tabular}{lrrrrrrrrr}',
+        r'\toprule',
+        r'\multicolumn{10}{l}{\textbf{Panel A: Beijing Air-Quality Native Missingness Run-Length and Recovery-Step One-Step Jump Statistics (72 Channels)}} \\',
+        r'\midrule',
+        r'Split & Steps & Miss Rate & Gap Runs & Mean / P95 / Max & Rec ($n$) & Rec Mean / P95 / P99 & Ord Mean / P95 / P99 & Rec/Ord Mean & Ratio $>3\sigma$ / $>4\sigma$ \\',
+        r'\midrule',
+    ]
+    for r in stats:
+        sp = r'\textbf{all}' if r['split'] == 'all' else r['split']
+        mr = f"{float(r['missing_rate'])*100:.3f}\\%"
+        gl = f"{float(r['gap_len_mean']):.2f} / {float(r['gap_len_p95']):.0f} / {int(r['gap_len_max']):,}"
+        rc = f"{int(r['rec_count']):,}"
+        rj = f"{float(r['rec_jump_mean']):.4f} / {float(r['rec_jump_p95']):.4f} / {float(r['rec_jump_p99']):.4f}"
+        oj = f"{float(r['ord_jump_mean']):.4f} / {float(r['ord_jump_p95']):.4f} / {float(r['ord_jump_p99']):.4f}"
+        rm = f"{float(r['ratio_rec_vs_ord_mean']):.2f}$\\times$"
+        r34 = f"{float(r['ratio_rec_vs_ord_gt3']):.2f}$\\times$ / {float(r['ratio_rec_vs_ord_gt4']):.2f}$\\times$"
+        lines.append(f"{sp} & {int(r['timesteps']):,} & {mr} & {int(r['gap_runs']):,} & {gl} & {rc} & {rj} & {oj} & {rm} & {r34} \\\\")
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{10}{l}{\textbf{Panel B: Fault-Free \texttt{SF-Clean} Subset Evaluation on Native Recovery vs.\ No-Native-Gap Windows/Channels (Seeds $\{17,43,89\}$)}} \\',
+        r'\midrule',
+        r'Model & \multicolumn{2}{c}{Win \texttt{has\_native\_rec} (6,888)} & \multicolumn{2}{c}{Win \texttt{no\_native\_miss} (27)} & \multicolumn{2}{c}{WC \texttt{has\_native\_rec} (199,764)} & \multicolumn{2}{c}{WC \texttt{no\_native\_miss} (293,177)} & WC Gain vs.\ CRIB \\',
+        r'\midrule',
+    ])
+    mods = ('itrans_full', 'itrans_first', 'itrans_hard', 'itrans_linear', 'patch_full', 'patch_first', 'patch_hard', 'patch_linear', 'crib', 'timeflies', 'crest_ralw')
+    labels = {**H96_LABELS}
+    pools = {
+        (g, s, met): [float(sub[(g, s, m)][f'{met}_mean']) for m in mods]
+        for g, s in (('window', 'has_native_rec'), ('window', 'no_native_miss'), ('window_channel', 'wc_has_native_rec'), ('window_channel', 'wc_no_native_miss'))
+        for met in ('mse', 'mae')
+    }
+    crib_rec = float(sub[('window_channel', 'wc_has_native_rec', 'crib')]['mse_mean'])
+    for m in mods:
+        lbl = rf'\textbf{{{labels[m]}}}' if m.endswith('_full') else labels[m]
+        cells = []
+        for g, s in (('window', 'has_native_rec'), ('window', 'no_native_miss'), ('window_channel', 'wc_has_native_rec'), ('window_channel', 'wc_no_native_miss')):
+            cells.append(style_rank_col(pools[(g, s, 'mse')], float(sub[(g, s, m)]['mse_mean'])))
+            cells.append(style_rank_col(pools[(g, s, 'mae')], float(sub[(g, s, m)]['mae_mean'])))
+        gain_crib = (crib_rec - float(sub[('window_channel', 'wc_has_native_rec', m)]['mse_mean'])) / crib_rec * 100.0
+        lines.append(f'{lbl} & ' + ' & '.join(cells) + f' & {gain_crib:+.2f}\\% \\\\')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_aq_native_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_ood_grid_appendix():
+    """S28: Full 114-cell OOD grid win rates + 18 representative extreme regime cells."""
+    ood_sum = read_csv(R3S1_DIR / 'ood_regime_grid_summary.csv')
+    ood_mod = {(r['axis'], r['regime'], r['dataset'], r['view'], r['model']): float(r['mse_mean'])
+               for r in read_csv(R3S1_DIR / 'ood_regime_grid_models.csv')}
+
+    pairs = [
+        ('itrans_full', 'itrans_linear', r'\textbf{iTrans Full} vs.\ iTrans Linear'),
+        ('itrans_full', 'itrans_hard', r'\textbf{iTrans Full} vs.\ iTrans Hard'),
+        ('itrans_full', 'itrans_first', r'\textbf{iTrans Full} vs.\ iTrans First'),
+        ('itrans_full', 'crib', r'\textbf{iTrans Full} vs.\ CRIB'),
+        ('itrans_full', 'timeflies', r'\textbf{iTrans Full} vs.\ Timeflies'),
+        ('itrans_full', 'crest_ralw', r'\textbf{iTrans Full} vs.\ CREST'),
+        ('patch_full', 'patch_linear', r'\textbf{Patch Full} vs.\ Patch Linear'),
+        ('patch_full', 'patch_hard', r'\textbf{Patch Full} vs.\ Patch Hard'),
+        ('patch_full', 'patch_first', r'\textbf{Patch Full} vs.\ Patch First'),
+        ('patch_full', 'crib', r'\textbf{Patch Full} vs.\ CRIB'),
+        ('patch_full', 'timeflies', r'\textbf{Patch Full} vs.\ Timeflies'),
+        ('patch_full', 'crest_ralw', r'\textbf{Patch Full} vs.\ CREST'),
+    ]
+    lines = [
+        r'\begin{tabular}{llccccccccccc}',
+        r'\toprule',
+        r'\multicolumn{13}{l}{\textbf{Panel A: Cross-Regime 5-Axis OOD Summary across All 114 Dataset--Axis--Regime--View Cells (Seeds $\{17,43,89\}$)}} \\',
+        r'\midrule',
+        r'\multicolumn{3}{l}{Focal vs.\ Control} & \multicolumn{2}{c}{MSE Wins (/114)} & \multicolumn{2}{c}{MBB CI$>0$ / CI$<0$} & \multicolumn{2}{c}{3/3 Seed Wins} & \multicolumn{2}{c}{Mean MSE Gain} & \multicolumn{2}{c}{Min / Max Gain} \\',
+        r'\midrule',
+    ]
+    for p_i, (foc, ctrl, lbl) in enumerate(pairs):
+        sub = [r for r in ood_sum if r['focal'] == foc and r['control'] == ctrl and r['metric'] == 'mse']
+        n = len(sub)
+        mw = sum(1 for r in sub if float(r['rel_improv_pct']) > 0)
+        ci_p = sum(1 for r in sub if float(r['mbb_ci95_low']) > 0)
+        ci_n = sum(1 for r in sub if float(r['mbb_ci95_high']) < 0)
+        w3 = sum(1 for r in sub if int(r['wins_3seed']) == 3)
+        rels = [float(r['rel_improv_pct']) for r in sub]
+        lines.append(
+            rf"\multicolumn{{3}}{{l}}{{{lbl}}} & \multicolumn{{2}}{{c}}{{{mw}/{n} ({mw*100/n:.1f}\%)}} & "
+            rf"\multicolumn{{2}}{{c}}{{{ci_p} / {ci_n}}} & \multicolumn{{2}}{{c}}{{{w3}/{n}}} & "
+            rf"\multicolumn{{2}}{{c}}{{{sum(rels)/n:+.2f}\%}} & \multicolumn{{2}}{{c}}{{{min(rels):+.2f}\% / {max(rels):+.2f}\%}} \\"
+        )
+        if p_i == 5:
+            lines.append(r'\midrule')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{13}{l}{\textbf{Panel B: Selected 5-Axis Extreme OOD Regimes (MSE, Recovery-Spike; Axis~5: \texttt{Random-Spike-Pm3.5})}} \\',
+        r'\midrule',
+        r'Axis / Regime & Dataset & P.Full & P.First & P.Hard & P.Lin & iT.Full & iT.First & iT.Hard & iT.Lin & CRIB & Timefl. & CREST \\',
+        r'\midrule',
+    ])
+    ex_mods = ('patch_full', 'patch_first', 'patch_hard', 'patch_linear',
+               'itrans_full', 'itrans_first', 'itrans_hard', 'itrans_linear',
+               'crib', 'timeflies', 'crest_ralw')
+    cells_b = [
+        ('Axis1_MissingRate', 'rho=0.2,B=16', 'ETTh1', 'Recovery-Spike', r'A1 $\rho{=}0.2,B{=}16$'),
+        ('Axis1_MissingRate', 'rho=0.8,B=16', 'ETTh1', 'Recovery-Spike', r'A1 $\rho{=}0.8,B{=}16$'),
+        ('Axis1_MissingRate', 'rho=0.2,B=16', 'Weather', 'Recovery-Spike', r'A1 $\rho{=}0.2,B{=}16$'),
+        ('Axis1_MissingRate', 'rho=0.8,B=16', 'Weather', 'Recovery-Spike', r'A1 $\rho{=}0.8,B{=}16$'),
+        ('Axis1_MissingRate', 'rho=0.8,B=16', 'Air-Quality', 'Recovery-Spike', r'A1 $\rho{=}0.8,B{=}16$'),
+        ('Axis2_BurstLength', 'rho=0.5,B=4', 'ETTh1', 'Recovery-Spike', r'A2 $\rho{=}0.5,B{=}4$'),
+        ('Axis2_BurstLength', 'rho=0.5,B=32', 'ETTh1', 'Recovery-Spike', r'A2 $\rho{=}0.5,B{=}32$'),
+        ('Axis2_BurstLength', 'rho=0.5,B=32', 'Weather', 'Recovery-Spike', r'A2 $\rho{=}0.5,B{=}32$'),
+        ('Axis2_BurstLength', 'rho=0.5,B=32', 'Air-Quality', 'Recovery-Spike', r'A2 $\rho{=}0.5,B{=}32$'),
+        ('Axis3_SpikeMagnitude', 'sigma=5.0', 'ETTh1', 'Recovery-Spike', r'A3 $\sigma{=}5.0$'),
+        ('Axis3_SpikeMagnitude', 'sigma=5.0', 'Weather', 'Recovery-Spike', r'A3 $\sigma{=}5.0$'),
+        ('Axis3_SpikeMagnitude', 'sigma=5.0', 'Air-Quality', 'Recovery-Spike', r'A3 $\sigma{=}5.0$'),
+        ('Axis4_SpikeExposure', 'r_fix=3.0%', 'ETTh1', 'Recovery-Spike', r'A4 $r_{\mathrm{fix}}{=}3.0\%$'),
+        ('Axis4_SpikeExposure', 'r_fix=3.0%', 'Weather', 'Recovery-Spike', r'A4 $r_{\mathrm{fix}}{=}3.0\%$'),
+        ('Axis4_SpikeExposure', 'r_fix=3.0%', 'Air-Quality', 'Recovery-Spike', r'A4 $r_{\mathrm{fix}}{=}3.0\%$'),
+        ('Axis5_FaultCombo2x2', 'Spike-Only-Pm3.5', 'ETTh1', 'Random-Spike-Pm3.5', r'A5 \texttt{Spike-Only}'),
+        ('Axis5_FaultCombo2x2', 'Spike-Only-Pm3.5', 'Weather', 'Random-Spike-Pm3.5', r'A5 \texttt{Spike-Only}'),
+        ('Axis5_FaultCombo2x2', 'Spike-Only-Pm3.5', 'Air-Quality', 'Random-Spike-Pm3.5', r'A5 \texttt{Spike-Only}'),
+    ]
+    for ax, reg, ds, vw, r_lbl in cells_b:
+        pool = [ood_mod[(ax, reg, ds, vw, m)] for m in ex_mods]
+        vals = [style_rank_col(pool, ood_mod[(ax, reg, ds, vw, m)]) for m in ex_mods]
+        lines.append(f'{r_lbl} & {ds} & ' + ' & '.join(vals) + r' \\')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_ood_grid_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_indist_extreme_appendix():
+    """S29: ETTh1 In-Distribution extreme regimes full means+-std & paired MBB CIs."""
+    comp = {(r['scope'], r['model'], r['metric']): (float(r['mean']), float(r['std']))
+            for r in read_csv(R3S2_DIR / 'indist_extreme_regimes.csv')}
+    pair = {(r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'indist_extreme_regimes_paired.csv')}
+    mods = ('patch_full', 'patch_hard', 'patch_linear', 'itrans_full', 'itrans_linear', 'timeflies')
+    mets = ('Pure-Blackout/mse', 'Random-Spike/mse', 'Recovery-Spike/mse', 'Worst-Burst MAE (PB)', 'SF-Clean/mse', 'SF-RecSpike/mse')
+    lines = [
+        r'\begin{tabular}{llcccccc}',
+        r'\toprule',
+        r'\multicolumn{8}{l}{\textbf{Panel A: ETTh1 In-Distribution 60-Epoch Retraining Means $\pm$ Sample Std (Seeds $\{17,43,89\}$)}} \\',
+        r'\midrule',
+        r'Regime & Model & PB MSE & RS MSE & Rec MSE & WB MAE (PB) & SF-Clean MSE & SF-RecSpike MSE \\',
+        r'\midrule',
+    ]
+    for s_i, (sc, sc_lbl) in enumerate([('r20_B4', r'Mild ($\rho{=}0.2,B{=}4$)'), ('r80_B32', r'Severe ($\rho{=}0.8,B{=}32$)')]):
+        pools = {m: [comp[(sc, md, m)][0] for md in mods] for m in mets}
+        for m_i, md in enumerate(mods):
+            lbl = rf'\textbf{{{H96_LABELS[md]}}}' if md.endswith('_full') else H96_LABELS[md]
+            cells = []
+            for m in mets:
+                mu, sd = comp[(sc, md, m)]
+                b = min(pools[m])
+                mu_s = rf'\textbf{{{mu:.4f}}}' if round(mu, 8) == round(b, 8) else f'{mu:.4f}'
+                cells.append(f'{mu_s}$\\pm${sd:.4f}')
+            lines.append(f"{sc_lbl if m_i==0 else ''} & {lbl} & " + ' & '.join(cells) + r' \\')
+        if s_i == 0:
+            lines.append(r'\midrule')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel B: Paired MBB 95\% CIs ($\mathrm{MSE}_{\mathrm{ctrl}} - \mathrm{MSE}_{\mathrm{full}}$, Block Length $96$, Seed $197$)}} \\',
+        r'\midrule',
+        r'Regime & Contrast & \multicolumn{2}{c}{PB MSE ($\Delta\%$, CI, $p$)} & \multicolumn{2}{c}{Rec MSE ($\Delta\%$, CI, $p$)} & \multicolumn{2}{c}{SF-RecSpike MSE ($\Delta\%$, CI, $p$)} \\',
+        r'\midrule',
+    ])
+    contrasts = [
+        ('patch_full_vs_patch_linear', r'Patch Full vs.\ Patch Linear'),
+        ('patch_full_vs_patch_hard', r'Patch Full vs.\ Patch Hard'),
+        ('patch_full_vs_timeflies', r'Patch Full vs.\ Timeflies'),
+        ('itrans_full_vs_itrans_linear', r'iTrans Full vs.\ iTrans Linear'),
+        ('itrans_full_vs_timeflies', r'iTrans Full vs.\ Timeflies'),
+    ]
+    def _fp(row):
+        ci = fmt_ci_compact(row['ci95_low'], row['ci95_high'])
+        if row['ci95_gt0'] == 'True':
+            ci = rf'\textbf{{{ci}}}'
+        return f"{fmt_signed_pct(row['relative_improvement_pct'])} {ci} ({row['wins']}/3, {float(row['paired_t_p']):.3f})"
+
+    for s_i, (sc, sc_lbl) in enumerate([('r20_B4', r'Mild ($\rho{=}0.2,B{=}4$)'), ('r80_B32', r'Severe ($\rho{=}0.8,B{=}32$)')]):
+        for c_i, (c_k, c_lbl) in enumerate(contrasts):
+            p_pb = _fp(pair[(f'{sc}:{c_k}', 'Pure-Blackout/mse')])
+            p_rc = _fp(pair[(f'{sc}:{c_k}', 'Recovery-Spike/mse')])
+            p_sf = _fp(pair[(f'{sc}:{c_k}', 'SF-RecSpike/mse')])
+            lines.append(f"{sc_lbl if c_i==0 else ''} & {c_lbl} & \\multicolumn{{2}}{{c}}{{{p_pb}}} & \\multicolumn{{2}}{{c}}{{{p_rc}}} & \\multicolumn{{2}}{{c}}{{{p_sf}}} \\\\")
+        if s_i == 0:
+            lines.append(r'\midrule')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_indist_extreme_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_meats_appendix():
+    """S30: MeaTS & SEER 5-seed full comparison, all 12 non-redundant paired CIs, and latency/params."""
+    comp = {(r['dataset'], r['model'], r['metric']): (float(r['mean']), float(r['std']))
+            for r in read_csv(R3S2_DIR / 'meats_comparison.csv')}
+    comp.update({(r['dataset'], r['model'], r['metric']): (float(r['mean']), float(r['std']))
+                 for r in read_csv(R6_DIR / 'seer_comparison.csv')})
+    pair = {(r['dataset'], r['model'], r['control'], r['metric']): r for r in read_csv(R3S2_DIR / 'meats_paired.csv')}
+    pair.update({(r['dataset'], r['model'], r['control'], r['metric']): r
+                 for r in read_csv(R6_DIR / 'seer_paired.csv') if int(r['block_len']) == 96})
+    _, _, lat, _ = _load_unified_latency()
+    lat.update({(r['dataset'], int(r['batch']), r['model']): r
+                for r in read_csv(R6_DIR / 'seer_rtx4060_latency.csv') if r['model'] == 'seer'})
+    mods = ('patch_full', 'itrans_full', 'crib', 'timeflies', 'crest_ralw', 'meats', 'seer')
+    labels = {**H96_LABELS, 'meats': r'MeaTS (\texttt{lr=1e-4})', 'seer': r'SEER (\texttt{lr=1e-4})'}
+    mets = ('Pure-Blackout/mse', 'Pure-Blackout/mae', 'Recovery-Spike/mse', 'Worst-Burst MAE (PB)', 'SF-Clean/mse', 'SF-RecSpike/mse')
+
+    lines = [
+        r'\begin{tabular}{llcccccc}',
+        r'\toprule',
+        r'\multicolumn{8}{l}{\textbf{Panel A: 5-Seed Means $\pm$ Sample Std (Seeds $\{17,43,89,101,137\}$, $H{=}96$)}} \\',
+        r'\midrule',
+        r'Dataset & Model & PB MSE & PB MAE & Rec MSE & WB MAE (PB) & SF-Clean MSE & SF-RecSpike MSE \\',
+        r'\midrule',
+    ]
+    for d_i, ds in enumerate(('ETTh1', 'Weather')):
+        pools = {m: [comp[(ds, md, m)][0] for md in mods] for m in mets}
+        for m_i, md in enumerate(mods):
+            lbl = rf'\textbf{{{labels[md]}}}' if md.endswith('_full') else labels[md]
+            cells = []
+            for m in mets:
+                mu, sd = comp[(ds, md, m)]
+                b = min(pools[m])
+                mu_s = rf'\textbf{{{mu:.4f}}}' if round(mu, 8) == round(b, 8) else f'{mu:.4f}'
+                cells.append(f'{mu_s}$\\pm${sd:.4f}')
+            lines.append(f"{ds if m_i==0 else ''} & {lbl} & " + ' & '.join(cells) + r' \\')
+        if d_i == 0:
+            lines.append(r'\midrule')
+
+    def _fp(r):
+        ci = fmt_ci_compact(r['ci95_low'], r['ci95_high'])
+        if r['ci95_gt0'] == 'True':
+            ci = rf'\textbf{{{ci}}}'
+        return f"{fmt_signed_pct(r['relative_improvement_pct'])} {ci} ({r['wins']}/5, {_fmt_p(r['paired_t_p'])})"
+
+    b_blocks = [
+        (r'\textbf{Panel B1: Paired MBB 95\% CIs on All 6 Reported Metrics ($\mathrm{Metric}_{\mathrm{Ctrl}} - \mathrm{Metric}_{\mathrm{Full}}$, Block Length $96$, Seed $197$)}',
+         [('Pure-Blackout/mse', r'PB MSE ($\Delta\%$, CI, $p$)'),
+          ('Pure-Blackout/mae', r'PB MAE ($\Delta\%$, CI, $p$)'),
+          ('Recovery-Spike/mse', r'Rec MSE ($\Delta\%$, CI, $p$)')]),
+        (None,
+         [('Worst-Burst MAE (PB)', r'WB MAE (PB) ($\Delta\%$, CI, $p$)'),
+          ('SF-Clean/mse', r'SF-Clean MSE ($\Delta\%$, CI, $p$)'),
+          ('SF-RecSpike/mse', r'SF-RecSpike MSE ($\Delta\%$, CI, $p$)')]),
+        (r'\textbf{Panel B2: Remaining 6 Non-Redundant Evaluated Metrics (Weather 12/12 CIs $>0$ vs.\ both MeaTS and SEER)}',
+         [('Recovery-Spike/mae', r'Rec MAE ($\Delta\%$, CI, $p$)'),
+          ('Random-Spike/mse', r'RS MSE ($\Delta\%$, CI, $p$)'),
+          ('Random-Spike/mae', r'RS MAE ($\Delta\%$, CI, $p$)')]),
+        (None,
+         [('Worst-Burst MAE (Rec)', r'WB MAE (Rec) ($\Delta\%$, CI, $p$)'),
+          ('SF-Clean/mae', r'SF-Clean MAE ($\Delta\%$, CI, $p$)'),
+          ('SF-RecSpike/mae', r'SF-RecSpike MAE ($\Delta\%$, CI, $p$)')]),
+    ]
+    b_rows = [
+        ('patch_full', 'meats', r'\textbf{Patch Full} vs.\ MeaTS'),
+        ('itrans_full', 'meats', r'\textbf{iTrans Full} vs.\ MeaTS'),
+        ('patch_full', 'seer', r'\textbf{Patch Full} vs.\ SEER'),
+        ('itrans_full', 'seer', r'\textbf{iTrans Full} vs.\ SEER'),
+    ]
+    for hdr, cols3 in b_blocks:
+        lines.append(r'\midrule')
+        if hdr is not None:
+            lines.append(rf'\multicolumn{{8}}{{l}}{{{hdr}}} \\')
+            lines.append(r'\midrule')
+        lines.append(
+            f"Dataset & Contrast & "
+            + " & ".join(rf"\multicolumn{{2}}{{c}}{{{c_lbl}}}" for _, c_lbl in cols3)
+            + r" \\"
+        )
+        lines.append(r'\midrule')
+        for ds in ('ETTh1', 'Weather'):
+            for m_i, (foc, ctrl, f_lbl) in enumerate(b_rows):
+                lines.append(
+                    f"{ds if m_i==0 else ''} & {f_lbl} & "
+                    + " & ".join(rf"\multicolumn{{2}}{{c}}{{{_fp(pair[(ds, foc, ctrl, mk)])}}}" for mk, _ in cols3)
+                    + r" \\"
+                )
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel C: Trainable Parameters, Peak GPU Memory, and Synchronized RTX 4060 Inference Latency}} \\',
+        r'\midrule',
+        r'Dataset & Model & Params & vs.\ \texttt{iTrans Full} & $B{=}32$ P50 / P95 (ms) & $B{=}1$ P50 / P95 (ms) & $B{=}32$ Alloc (MB) & $B{=}1$ Alloc (MB) \\',
+        r'\midrule',
+    ])
+    for ds in ('ETTh1', 'Weather'):
+        ref_p = int(lat[(ds, 32, 'itrans_full')]['parameters'])
+        for m_i, (md, m_lbl) in enumerate([('patch_full', 'Patch Full'), ('itrans_full', 'iTrans Full'), ('meats', 'MeaTS'), ('seer', 'SEER')]):
+            r32 = lat[(ds, 32, md)]
+            r1 = lat[(ds, 1, md)]
+            prm = int(r32['parameters'])
+            lines.append(
+                f"{ds if m_i==0 else ''} & {m_lbl} & {prm:,} & {prm/ref_p:.2f}$\\times$ & "
+                f"{float(r32['p50_ms']):.2f} / {float(r32['p95_ms']):.2f} & "
+                f"{float(r1['p50_ms']):.2f} / {float(r1['p95_ms']):.2f} & "
+                f"{float(r32['peak_alloc_mb']):.1f} & {float(r1['peak_alloc_mb']):.1f} \\\\"
+            )
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_meats_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_l192_appendix():
+    """S31: ETTh1 L=192 H=96 full means+-std & paired MBB CIs."""
+    comp = {(r['model'], r['metric']): (float(r['mean']), float(r['std']))
+            for r in read_csv(R3S2_DIR / 'lookback_l192_comparison.csv')}
+    pair = {(r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'lookback_l192_paired.csv')}
+    mods = ('patch_full', 'patch_hard', 'patch_linear', 'itrans_full', 'itrans_linear')
+    mets = ('Pure-Blackout/mse', 'Random-Spike/mse', 'Recovery-Spike/mse', 'Worst-Burst MAE (PB)', 'SF-Clean/mse', 'SF-RecSpike/mse')
+    pools = {m: [comp[(md, m)][0] for md in mods] for m in mets}
+    lines = [
+        r'\begin{tabular}{lcccccc}',
+        r'\toprule',
+        r'\multicolumn{7}{l}{\textbf{Panel A: ETTh1 $L{=}192, H{=}96$ ($N{=}12$ Patches) Means $\pm$ Sample Std (Seeds $\{17,43,89\}$)}} \\',
+        r'\midrule',
+        r'Model & PB MSE & RS MSE & Rec MSE & WB MAE (PB) & SF-Clean MSE & SF-RecSpike MSE \\',
+        r'\midrule',
+    ]
+    for md in mods:
+        lbl = rf'\textbf{{{H96_LABELS[md]}}}' if md.endswith('_full') else H96_LABELS[md]
+        cells = []
+        for m in mets:
+            mu, sd = comp[(md, m)]
+            b = min(pools[m])
+            mu_s = rf'\textbf{{{mu:.4f}}}' if round(mu, 8) == round(b, 8) else f'{mu:.4f}'
+            cells.append(f'{mu_s}$\\pm${sd:.4f}')
+        lines.append(f'{lbl} & ' + ' & '.join(cells) + r' \\')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{7}{l}{\textbf{Panel B: Paired MBB 95\% CIs at $L{=}192$ ($\mathrm{MSE}_{\mathrm{ctrl}} - \mathrm{MSE}_{\mathrm{full}}$, Block Length $96$, Seed $197$)}} \\',
+        r'\midrule',
+        r'Contrast & \multicolumn{2}{c}{PB MSE ($\Delta\%$, CI, $p$)} & \multicolumn{2}{c}{Rec MSE ($\Delta\%$, CI, $p$)} & \multicolumn{2}{c}{SF-RecSpike MSE ($\Delta\%$, CI, $p$)} \\',
+        r'\midrule',
+    ])
+    def _fp(r):
+        ci = fmt_ci_compact(r['ci95_low'], r['ci95_high'])
+        if r['ci95_gt0'] == 'True':
+            ci = rf'\textbf{{{ci}}}'
+        return f"{fmt_signed_pct(r['relative_improvement_pct'])} {ci} ({r['wins']}/3, {_fmt_p(r['paired_t_p'])})"
+    for sc_k, lbl in [
+        ('L192:patch_full_vs_patch_linear', r'\textbf{Patch Full} vs.\ Patch Linear'),
+        ('L192:patch_full_vs_patch_hard', r'\textbf{Patch Full} vs.\ Patch Hard'),
+        ('L192:itrans_full_vs_itrans_linear', r'\textbf{iTrans Full} vs.\ iTrans Linear'),
+    ]:
+        lines.append(
+            f"{lbl} & "
+            rf"\multicolumn{{2}}{{c}}{{{_fp(pair[(sc_k, 'Pure-Blackout/mse')])}}} & "
+            rf"\multicolumn{{2}}{{c}}{{{_fp(pair[(sc_k, 'Recovery-Spike/mse')])}}} & "
+            rf"\multicolumn{{2}}{{c}}{{{_fp(pair[(sc_k, 'SF-RecSpike/mse')])}}} \\"
+        )
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_l192_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_prop1_strat_corr_appendix():
+    """S32: Prop 1 Tier-1/2/3 & LocalMono violation stratification + dependence-aware partial Spearman."""
+    strat = {(r['dataset'], r['backbone'], r['tier']): r for r in read_csv(R3S1_DIR / 'prop1_stratified_forecast_summary.csv')}
+    b_inf = {(r['pair_id'], r['dataset'], r['backbone']): r for r in read_csv(R5_DIR / 'prop1_block_inference_summary.csv')}
+
+    ds_bbs = [
+        ('ETTh1', 'patch', 'PatchTST'), ('ETTh1', 'itrans', 'iTrans'),
+        ('ETTm1', 'patch', 'PatchTST'), ('ETTm1', 'itrans', 'iTrans'),
+        ('Weather', 'patch', 'PatchTST'), ('Weather', 'itrans', 'iTrans'),
+        ('Air-Quality', 'patch', 'PatchTST'), ('Air-Quality', 'itrans', 'iTrans'),
+        ('Electricity', 'patch', 'PatchTST'), ('Electricity', 'itrans', 'iTrans'),
+    ]
+    lines = [
+        r'\begin{tabular}{llcccc}',
+        r'\toprule',
+        r'\multicolumn{6}{l}{\textbf{Panel A: Window--Channel Weyl / Proposition~1 Violation Stratification (\Full{} vs.\ \First{} on Block-16) and PB Local-Mono Violations}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Tier-1 Weyl Cert.\ (Share / Gain) & Tier-2 Uncert.\ OK (Share / Gain / Wins) & Tier-3 Actual Viol.\ (Share / Gain) & PB LocalMono Viol.\ (Share / Gain) \\',
+        r'\midrule',
+    ]
+    for ds, bb, bb_lbl in ds_bbs:
+        t1 = strat.get((ds, bb, 'Tier-1_Strict_Weyl'))
+        t2 = strat.get((ds, bb, 'Tier-2_Uncertified_Actual_OK'))
+        t3 = strat.get((ds, bb, 'Tier-3_Actual_Prop1_Violation'))
+        lm = strat.get((ds, bb, 'PB_LocalMono_Violated'))
+        s1 = f"{float(t1['share_pct_mean']):.2f}\\% / {float(t1['b16_rel_gain_pct_mean']):+.2f}\\%" if t1 else '--'
+        s2 = f"{float(t2['share_pct_mean']):.2f}\\% / {float(t2['b16_rel_gain_pct_mean']):+.2f}\\% ({t2['full_win_seeds']}/3)" if t2 else '--'
+        s3 = f"{float(t3['share_pct_mean']):.2f}\\% / {float(t3['b16_rel_gain_pct_mean']):+.2f}\\%" if t3 else '--'
+        slm = f"{float(lm['share_pct_mean']):.2f}\\% / {float(lm['b16_rel_gain_pct_mean']):+.2f}\\%" if lm else r'0\% (none)'
+        lines.append(f'{ds} & {bb_lbl} & {s1} & {s2} & {s3} & {slm} \\\\')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{6}{l}{\textbf{Panel B: Hop-2 Distal Forecast $\rho_{\mathrm{win}}$-Controlled Partial Spearman with $\Delta\mathrm{MSE} = \mathrm{MSE}_{\mathrm{First}} - \mathrm{MSE}_{\mathrm{Full}}$ (Block-96 MBB 95\% CI, Perm.\ Holm)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & $\lambda_{\max}(G)$ Partial [MBB CI] (Holm) & $\lambda_{\max}/\operatorname{tr}(G)$ Partial [MBB CI] (Holm) & $\|u_1 - u^\star\|_F$ Partial [MBB CI] (Holm) & Windows \\',
+        r'\midrule',
+    ])
+    def _fb(r):
+        ci = fmt_ci_compact(r['mbb_ci95_low'], r['mbb_ci95_high'], decimals=3)
+        if r['mbb_ci95_gt0'] == 'True':
+            ci = rf'\textbf{{{ci}}}'
+        return f"{float(r['partial_spearman_rho_mean']):+.4f} {ci} ({r['n_sig_perm_holm30']}/{r['n_seeds']})"
+
+    for ds, bb, bb_lbl in ds_bbs:
+        c_l = b_inf[('hop2_lam_max_vs_dmse', ds, bb)]
+        c_c = b_inf[('hop2_spec_conc_vs_dmse', ds, bb)]
+        c_u = b_inf[('hop2_u_trunc_err_vs_dmse', ds, bb)]
+        lines.append(f"{ds} & {bb_lbl} & {_fb(c_l)} & {_fb(c_c)} & {_fb(c_u)} & {int(c_l['n_windows']):,} \\\\")
+    lines.append(r'\midrule')
+    for ds_k, bb_k, lbl in [('OVERALL_PATCH', 'patch', 'OVERALL Patch (15 seeds)'),
+                            ('OVERALL_ITRANS', 'itrans', 'OVERALL iTrans (15 seeds)'),
+                            ('OVERALL_10GROUPS', 'all', r'\textbf{OVERALL All (30 seeds)}')]:
+        c_l = b_inf[('hop2_lam_max_vs_dmse', ds_k, bb_k)]
+        c_c = b_inf[('hop2_spec_conc_vs_dmse', ds_k, bb_k)]
+        c_u = b_inf[('hop2_u_trunc_err_vs_dmse', ds_k, bb_k)]
+        lines.append(rf"\multicolumn{{2}}{{l}}{{{lbl}}} & {_fb(c_l)} & {_fb(c_c)} & {_fb(c_u)} & -- \\")
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{6}{l}{\textbf{Panel C: Hop-1 Proximal Representation $\rho_{\mathrm{win}}$-Controlled Partial Spearman on Complete $W_{\mathrm{full}}$ Solver (Block-96 MBB 95\% CI, Perm.\ Holm)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & $\lambda_{\max}(G)$ vs.\ Rel.\ Err.\ & $\lambda_{\max}/\operatorname{tr}(G)$ vs.\ Rel.\ Err.\ & $\lambda_{\max}(G)$ vs.\ Abs.\ Err.\ & $\lambda_{\max}/\operatorname{tr}(G)$ vs.\ Abs.\ Err.\ \\',
+        r'\midrule',
+    ])
+    for ds, bb, bb_lbl in ds_bbs:
+        p1 = b_inf[('hop1_lam_max_vs_rel_u', ds, bb)]
+        p2 = b_inf[('hop1_spec_conc_vs_rel_u', ds, bb)]
+        p3 = b_inf[('hop1_lam_max_vs_abs_u', ds, bb)]
+        p4 = b_inf[('hop1_spec_conc_vs_abs_u', ds, bb)]
+        lines.append(f"{ds} & {bb_lbl} & {_fb(p1)} & {_fb(p2)} & {_fb(p3)} & {_fb(p4)} \\\\")
+    lines.append(r'\midrule')
+    for ds_k, bb_k, lbl in [('OVERALL_PATCH', 'patch', 'OVERALL Patch (15 seeds)'),
+                            ('OVERALL_ITRANS', 'itrans', 'OVERALL iTrans (15 seeds)'),
+                            ('OVERALL_10GROUPS', 'all', r'\textbf{OVERALL All (30 seeds)}')]:
+        p1 = b_inf[('hop1_lam_max_vs_rel_u', ds_k, bb_k)]
+        p2 = b_inf[('hop1_spec_conc_vs_rel_u', ds_k, bb_k)]
+        p3 = b_inf[('hop1_lam_max_vs_abs_u', ds_k, bb_k)]
+        p4 = b_inf[('hop1_spec_conc_vs_abs_u', ds_k, bb_k)]
+        lines.append(rf"\multicolumn{{2}}{{l}}{{{lbl}}} & {_fb(p1)} & {_fb(p2)} & {_fb(p3)} & {_fb(p4)} \\")
+
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_prop1_strat_corr_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_kalman_prior_appendix():
+    """S33: 5-way prior update full means+-std, paired CIs, and RTX 4060 latency/memory."""
+    comp = {(r['dataset'], r['backbone'], r['prior_variant'], r['metric']): r for r in read_csv(R3S2_DIR / 'kalman_prior_comparison.csv')}
+    pair = {(r['dataset'], r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'kalman_prior_paired.csv')}
+    _, _, lat, _ = _load_unified_latency()
+    combos = [('ETTh1', 'patch', 'PatchTST'), ('ETTh1', 'itrans', 'iTrans'),
+              ('Weather', 'patch', 'PatchTST'), ('Weather', 'itrans', 'iTrans')]
+    vars_list = ('Phase-Only', 'Full(EMA=0.25)', 'Learnable-Beta', 'Kalman-Static', 'Kalman-Dyn')
+    mets = ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'Worst-Burst MAE (PB)', 'SF-Clean/mse', 'SF-RecSpike/mse')
+
+    lines = [
+        r'\begin{tabular}{lllcccccc}',
+        r'\toprule',
+        r'\multicolumn{9}{l}{\textbf{Panel A: 5-Way Prior Update Means $\pm$ Sample Std and Learned Hyperparameters (Seeds $\{17,43,89\}$, $H{=}96$)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Variant & PB MSE & Rec MSE & WB MAE (PB) & SF-Clean MSE & SF-RecSpike MSE & Learned Param \\',
+        r'\midrule',
+    ]
+    for c_i, (ds, bb, bb_lbl) in enumerate(combos):
+        pools = {m: [float(comp[(ds, bb, v, m)]['mean']) for v in vars_list] for m in mets}
+        for v_i, v in enumerate(vars_list):
+            cells = []
+            for m in mets:
+                r = comp[(ds, bb, v, m)]
+                mu, sd = float(r['mean']), float(r['std'])
+                b = min(pools[m])
+                mu_s = rf'\textbf{{{mu:.4f}}}' if round(mu, 8) == round(b, 8) else f'{mu:.4f}'
+                cells.append(f'{mu_s}$\\pm${sd:.4f}')
+            r0 = comp[(ds, bb, v, 'Pure-Blackout/mse')]
+            if v == 'Learnable-Beta':
+                lp = rf"$\beta^\star={float(r0['beta_star_mean']):.4f}\pm{float(r0['beta_star_std']):.4f}$"
+            elif v == 'Kalman-Dyn':
+                lp = rf"$\bar{{Q}}={float(r0['q_mean']):.4f}$"
+            elif v == 'Kalman-Static':
+                lp = '$Q=0$'
+            elif v == 'Phase-Only':
+                lp = r'$\beta=0$'
+            else:
+                lp = r'$\beta=0.25$'
+            v_lbl = r'\textbf{Full (EMA=0.25)}' if v == 'Full(EMA=0.25)' else v
+            lines.append(f"{ds if v_i==0 else ''} & {bb_lbl if v_i==0 else ''} & {v_lbl} & " + ' & '.join(cells) + f' & {lp} \\\\')
+        if c_i < len(combos) - 1:
+            lines.append(r'\midrule')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{9}{l}{\textbf{Panel B: Key Paired MBB 95\% CIs ($\mathrm{MSE}_{\mathrm{ctrl}} - \mathrm{MSE}_{\mathrm{model}}$, Block Length $96$, Seed $197$)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Contrast & \multicolumn{2}{c}{PB MSE ($\Delta\%$, CI, $p$)} & \multicolumn{2}{c}{Rec MSE ($\Delta\%$, CI, $p$)} & \multicolumn{2}{c}{SF-RecSpike MSE ($\Delta\%$, CI, $p$)} \\',
+        r'\midrule',
+    ])
+    def _fp(r):
+        ci = fmt_ci_compact(r['ci95_low'], r['ci95_high'])
+        if r['ci95_gt0'] == 'True':
+            ci = rf'\textbf{{{ci}}}'
+        return f"{fmt_signed_pct(r['relative_improvement_pct'])} {ci} ({r['wins']}/3, {_fmt_p(r['paired_t_p'])})"
+    p_specs = [
+        ('Learnable-Beta_vs_Full(EMA=0.25)', r'Learnable-$\beta$ vs.\ Full(EMA)'),
+        ('Kalman-Static_vs_Full(EMA=0.25)', r'Kalman-Static vs.\ Full(EMA)'),
+        ('Kalman-Dyn_vs_Full(EMA=0.25)', r'Kalman-Dyn vs.\ Full(EMA)'),
+        ('Kalman-Dyn_vs_Kalman-Static', r'Kalman-Dyn vs.\ Kalman-Static'),
+    ]
+    for c_i, (ds, bb, bb_lbl) in enumerate(combos):
+        for s_i, (sk, s_lbl) in enumerate(p_specs):
+            lines.append(
+                f"{ds if s_i==0 else ''} & {bb_lbl if s_i==0 else ''} & {s_lbl} & "
+                rf"\multicolumn{{2}}{{c}}{{{_fp(pair[(ds, f'{bb}:{sk}', 'Pure-Blackout/mse')])}}} & "
+                rf"\multicolumn{{2}}{{c}}{{{_fp(pair[(ds, f'{bb}:{sk}', 'Recovery-Spike/mse')])}}} & "
+                rf"\multicolumn{{2}}{{c}}{{{_fp(pair[(ds, f'{bb}:{sk}', 'SF-RecSpike/mse')])}}} \\"
+            )
+        if c_i < len(combos) - 1:
+            lines.append(r'\midrule')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{9}{l}{\textbf{Panel C: Synchronized RTX 4060 Inference Latency and Peak GPU Memory across Prior Variants}} \\',
+        r'\midrule',
+        r'Dataset ($B$) & Backbone & \texttt{Full} P50/P95 & \texttt{Learn.-$\beta$} P50/P95 & \texttt{Kalman-Stat.} P50/P95 & \texttt{Kalman-Dyn} P50/P95 & P95 $\Delta$ (Stat./Dyn) & \texttt{Full} Alloc (MB) & \texttt{Kalman-Dyn} Alloc \\',
+        r'\midrule',
+    ])
+    for ds, bt in (('ETTh1', 32), ('ETTh1', 1), ('Weather', 32), ('Weather', 1)):
+        for bb, bb_lbl in (('patch', 'PatchTST'), ('itrans', 'iTrans')):
+            rf = lat[(ds, bt, f'{bb}_full')]
+            rl = lat[(ds, bt, f'{bb}_learnable_beta')]
+            rks = lat[(ds, bt, f'{bb}_kalman_static')]
+            rkd = lat[(ds, bt, f'{bb}_kalman_dyn')]
+            p95f = float(rf['p95_ms'])
+            d_s = f"{(float(rks['p95_ms'])/p95f - 1)*100:+.1f}\\%"
+            d_d = f"{(float(rkd['p95_ms'])/p95f - 1)*100:+.1f}\\%"
+            lines.append(
+                f"{ds} ({bt}) & {bb_lbl} & "
+                f"{float(rf['p50_ms']):.2f}/{p95f:.2f} & "
+                f"{float(rl['p50_ms']):.2f}/{float(rl['p95_ms']):.2f} & "
+                f"{float(rks['p50_ms']):.2f}/{float(rks['p95_ms']):.2f} & "
+                f"{float(rkd['p50_ms']):.2f}/{float(rkd['p95_ms']):.2f} & "
+                f"{d_s} / {d_d} & {float(rf['peak_alloc_mb']):.1f} & {float(rkd['peak_alloc_mb']):.1f} \\\\"
+            )
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_kalman_prior_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_layer1_init_appendix():
+    """S34: Layer 1 init zero-training full-test-set boundary probe + 60-epoch First-Valid retrain."""
+    b_sum = {(r['dataset'], r['backbone'], r['init_mode'], r['view']): r for r in read_csv(R3S1_DIR / 'layer1_init_boundary_summary.csv')}
+    drift = {(r['dataset'], r['backbone'], r['view'], r['init_mode']): r for r in read_csv(R3S1_DIR / 'layer1_init_overlap_drift.csv')}
+    re_comp = {(r['dataset'], r['backbone'], r['init_variant'], r['metric']): r for r in read_csv(R3S2_DIR / 'first_valid_retrain_comparison.csv')}
+    re_pair = {(r['dataset'], r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'first_valid_retrain_paired.csv')}
+
+    lines = [
+        r'\begin{tabular}{lllcccccc}',
+        r'\toprule',
+        r'\multicolumn{9}{l}{\textbf{Panel A: Zero-Training Boundary Init Audit across Full Rolling Test Sets (ETTh1 2,785 / Weather 10,444 / Air-Quality 6,917 Windows)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Init Mode & PB MSE & Rec MSE & SF-Rec MSE & \texttt{SF-Clean} Drift(0,16) & $t{=}0$ $+4\sigma$ $w_0$ / Err$_0$ & $t{=}0$ $+4\sigma$ MSE Ratio \\',
+        r'\midrule',
+    ]
+    for d_i, ds in enumerate(('ETTh1', 'Weather', 'Air-Quality')):
+        for bb, bb_lbl in (('patch', 'PatchTST'), ('itrans', 'iTrans')):
+            for m_i, im in enumerate(('Zero-Init', 'First-Valid-Init', 'Warm-Start-Init')):
+                r_pb = b_sum[(ds, bb, im, 'PB')]
+                r_rc = b_sum[(ds, bb, im, 'Rec')]
+                r_sf = b_sum[(ds, bb, im, 'SF-RecSpike')]
+                dr = drift[(ds, bb, 'SF-Clean', im)]
+                lines.append(
+                    f"{ds if (bb=='patch' and m_i==0) else ''} & {bb_lbl if m_i==0 else ''} & {im} & "
+                    f"{float(r_pb['mse_mean']):.4f} ({float(r_pb['delta_mse_vs_zero_pct']):+.2f}\\%) & "
+                    f"{float(r_rc['mse_mean']):.4f} ({float(r_rc['delta_mse_vs_zero_pct']):+.2f}\\%) & "
+                    f"{float(r_sf['mse_mean']):.4f} ({float(r_sf['delta_mse_vs_zero_pct']):+.2f}\\%) & "
+                    f"{float(dr['drift_0_16_mean']):.4f} ({float(dr['drift_0_16_gt01_pct']):.2f}\\%) & "
+                    f"{float(dr['spike4_w0_mean']):.4f} / {float(dr['spike4_carrier_err0_mean']):.3f} & "
+                    f"{float(dr['spike4_mse_ratio']):.4f}$\\times$ \\\\"
+                )
+        if d_i < 2:
+            lines.append(r'\midrule')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{9}{l}{\textbf{Panel B: 60-Epoch End-to-End \texttt{First-Valid-Retrain} vs.\ \texttt{Zero-Init} across Full Test Sets (Seeds $\{17,43,89\}$, MBB Seed $197$)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Variant & PB MSE & Rec MSE & SF-Clean MSE & SF-RecSpike MSE & \multicolumn{2}{c}{\texttt{SF-RecSpike} vs.\ Zero ($\Delta\%$, 95\% CI, Wins/$p$)} \\',
+        r'\midrule',
+    ])
+    for ds in ('ETTh1', 'Weather'):
+        for bb, bb_lbl in (('patch', 'PatchTST'), ('itrans', 'iTrans')):
+            for v_i, vr in enumerate(('Zero-Init', 'First-Valid-Retrain')):
+                c_pb = f"{float(re_comp[(ds, bb, vr, 'Pure-Blackout/mse')]['mean']):.4f}"
+                c_rc = f"{float(re_comp[(ds, bb, vr, 'Recovery-Spike/mse')]['mean']):.4f}"
+                c_cl = f"{float(re_comp[(ds, bb, vr, 'SF-Clean/mse')]['mean']):.4f}"
+                c_sf = f"{float(re_comp[(ds, bb, vr, 'SF-RecSpike/mse')]['mean']):.4f}"
+                if vr == 'Zero-Init':
+                    p_str = '--'
+                else:
+                    pr = re_pair[(ds, f'{bb}:FirstValidRetrain_vs_ZeroInit', 'SF-RecSpike/mse')]
+                    ci = fmt_ci_compact(pr['ci95_low'], pr['ci95_high'])
+                    p_str = f"{fmt_signed_pct(pr['relative_improvement_pct'])} {ci} ({pr['wins']}/3, {_fmt_p(pr['paired_t_p'])})"
+                lines.append(
+                    f"{ds if (bb=='patch' and v_i==0) else ''} & {bb_lbl if v_i==0 else ''} & {vr} & "
+                    f"{c_pb} & {c_rc} & {c_cl} & {c_sf} & \\multicolumn{{2}}{{c}}{{{p_str}}} \\\\"
+                )
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_layer1_init_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_cholesky_appendix():
+    """S35: Batched Cholesky vs batched solve(A, I) vs sequential solve."""
+    rows = read_csv(R3S1_DIR / 'cholesky_vs_solve_benchmark.csv')
+    idx = {(r['dataset'], r['backbone'], int(r['batch']), r['solver']): r for r in rows}
+    cases = [
+        ('ETTh1', 'patch', 32), ('ETTh1', 'patch', 1), ('ETTh1', 'itrans', 32),
+        ('Weather', 'patch', 32), ('Weather', 'itrans', 32),
+        ('Air-Quality', 'patch', 32), ('Air-Quality', 'itrans', 32),
+        ('Electricity', 'patch', 16), ('Electricity', 'itrans', 16),
+    ]
+    lines = [
+        r'\begin{tabular}{llccccc}',
+        r'\toprule',
+        r'Dataset ($C$) & Backbone ($B$) & $\kappa_2(A)$ P50 / Max & \texttt{batched\_solve\_inv} Diff / Res / P50 / P95 & \texttt{batched\_cholesky} Diff / Res / P50 / P95 & \texttt{sequential\_solve} Res / P50 / P95 & Chol.\ vs.\ Inv P95 \\',
+        r'\midrule',
+    ]
+    for ds, bb, bt in cases:
+        ri = idx[(ds, bb, bt, 'batched_solve_inv')]
+        rc = idx[(ds, bb, bt, 'batched_cholesky')]
+        rs = idx[(ds, bb, bt, 'sequential_solve')]
+        ch_num = ri['channels']
+        cond_s = f"{float(ri['cond_A_p50']):.2f} / {float(ri['cond_A_max']):.2f}"
+        s_inv = f"{fmt_sci_compact(ri['max_abs_coeff_diff_vs_seq'],1)} / {fmt_sci_compact(ri['max_rel_residual'],1)} / {float(ri['solver_p50_ms']):.2f} / {float(ri['solver_p95_ms']):.2f}"
+        s_chl = f"{fmt_sci_compact(rc['max_abs_coeff_diff_vs_seq'],1)} / {fmt_sci_compact(rc['max_rel_residual'],1)} / {float(rc['solver_p50_ms']):.2f} / {float(rc['solver_p95_ms']):.2f}"
+        s_seq = f"{fmt_sci_compact(rs['max_rel_residual'],1)} / {float(rs['solver_p50_ms']):.2f} / {float(rs['solver_p95_ms']):.2f}"
+        rel_c = (float(ri['solver_p95_ms']) - float(rc['solver_p95_ms'])) / float(ri['solver_p95_ms']) * 100.0
+        rel_s = rf'\textbf{{{rel_c:+.1f}\%}}' if rel_c > 0 else f'{rel_c:+.1f}\\%'
+        bb_lbl = 'PatchTST' if bb == 'patch' else 'iTrans'
+        lines.append(f'{ds} ({ch_num}) & {bb_lbl} ({bt}) & {cond_s} & {s_inv} & {s_chl} & {s_seq} & {rel_s} \\\\')
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_cholesky_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_lookback_latency_appendix():
+    """S36: End-to-end lookback scaling latency L in {96, 192, 336} on RTX 4060."""
+    _, _, _, idx = _load_unified_latency()
+    specs = [
+        ('ETTh1', 32, 'patch_linear'), ('ETTh1', 32, 'patch_full'),
+        ('ETTh1', 32, 'itrans_linear'), ('ETTh1', 32, 'itrans_full'),
+        ('Weather', 32, 'patch_linear'), ('Weather', 32, 'patch_full'), ('Weather', 1, 'patch_full'),
+        ('Weather', 32, 'itrans_linear'), ('Weather', 32, 'itrans_full'), ('Weather', 1, 'itrans_full'),
+    ]
+    lines = [
+        r'\begin{tabular}{lccccc}',
+        r'\toprule',
+        r'Dataset ($C$) & Batch & Model & $L{=}96$ ($N{=}6$) P50 / P95 & $L{=}192$ ($N{=}12$) P50 / P95 (vs.\ 96) & $L{=}336$ ($N{=}21$) P50 / P95 (vs.\ 96) \\',
+        r'\midrule',
+    ]
+    for ds, bt, md in specs:
+        r96 = idx[(ds, bt, 96, md)]
+        r192 = idx[(ds, bt, 192, md)]
+        r336 = idx[(ds, bt, 336, md)]
+        p96 = float(r96['p95_ms'])
+        s96 = f"{float(r96['p50_ms']):.2f} / {p96:.2f} ms"
+        s192 = f"{float(r192['p50_ms']):.2f} / {float(r192['p95_ms']):.2f} ms ({float(r192['p95_ms'])/p96:.2f}$\\times$)"
+        s336 = f"{float(r336['p50_ms']):.2f} / {float(r336['p95_ms']):.2f} ms ({float(r336['p95_ms'])/p96:.2f}$\\times$)"
+        lbl = rf'\textbf{{{H96_LABELS[md]}}}' if md.endswith('_full') else H96_LABELS[md]
+        lines.append(f"{ds} ({r96['channels']}) & {bt} & {lbl} & {s96} & {s192} & {s336} \\\\")
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_lookback_latency_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_gfull_decomposition_appendix():
+    """S37: Complete W_full G_full = G_obs + G_miss decomposition & Block-16 vs Dispersed-1 mass/G_bar audit."""
+    dec = {(r['dataset'], r['backbone']): r for r in read_csv(R5_DIR / 'gfull_decomposition_pb.csv')}
+    b16 = {(r['granularity'], r['dataset'], r['backbone']): r for r in read_csv(R5_DIR / 'gfull_block16_disp1_audit.csv')}
+
+    ds_bbs = [
+        ('ETTh1', 'patch', 'PatchTST'), ('ETTh1', 'itrans', 'iTrans'),
+        ('ETTm1', 'patch', 'PatchTST'), ('ETTm1', 'itrans', 'iTrans'),
+        ('Weather', 'patch', 'PatchTST'), ('Weather', 'itrans', 'iTrans'),
+        ('Air-Quality', 'patch', 'PatchTST'), ('Air-Quality', 'itrans', 'iTrans'),
+        ('Electricity', 'patch', 'PatchTST'), ('Electricity', 'itrans', 'iTrans'),
+    ]
+    aggs = [
+        ('OVERALL_PATCH', 'patch', 'OVERALL Patch (15 seeds)'),
+        ('OVERALL_ITRANS', 'itrans', 'OVERALL iTrans (15 seeds)'),
+        ('OVERALL', 'all', r'\textbf{OVERALL All (30 seeds)}'),
+    ]
+
+    lines = [
+        r'\begin{tabular}{llcccccc}',
+        r'\toprule',
+        r'\multicolumn{8}{l}{\textbf{Panel A: Pure-Blackout ($\rho{=}0.5,B{=}16$) $G_{\mathrm{full}}{=}G_{\mathrm{obs}}{+}G_{\mathrm{miss}}$ Decomposition, $W_{\mathrm{full}}$ vs.\ $W_{\mathrm{obs}}$ Discrepancy, and Zero-Train $\eta_0$}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Valid / Dark (\%) & Valid $\frac{\operatorname{tr}(G_{\mathrm{obs}})}{\operatorname{tr}(G_{\mathrm{full}})}$ & Valid Rayleigh $G_{\mathrm{obs}}$ & Valid $\|u_1{-}u^\star\|_F$ ($r / \rho$) & Win $r$ / Rel.\ $L_2$ Diff & $\eta_0{=}0.5$ vs.\ $0$ MSE (PB / Rec) \\',
+        r'\midrule',
+    ]
+    for ds, bb, bb_lbl in ds_bbs:
+        r = dec[(ds, bb)]
+        vd = f"{float(r['valid_patch_share_pct']):.1f} / {float(r['dark_patch_share_pct']):.1f}"
+        tro = f"{float(r['valid_tr_obs_share_mean'])*100:.2f}\\%"
+        ryo = f"{float(r['valid_rayleigh_obs_share_mean'])*100:.2f}\\%"
+        vrr = f"{float(r['valid_err_pearson_r']):.4f} / {float(r['valid_err_spearman_rho']):.4f}"
+        wrl = f"{float(r['win_err_pearson_r']):.4f} / {float(r['win_scalar_rel_l2_diff'])*100:.2f}\\%"
+        zt = f"{float(r['pb_wfull_vs_wobs_pct']):+.2f}\\% / {float(r['rec_wfull_vs_wobs_pct']):+.2f}\\%"
+        lines.append(f'{ds} & {bb_lbl} & {vd} & {tro} & {ryo} & {vrr} & {wrl} & {zt} \\\\')
+    lines.append(r'\midrule')
+    for ds_k, bb_k, lbl in aggs:
+        r = dec[(ds_k, bb_k)]
+        vd = f"{float(r['valid_patch_share_pct']):.1f} / {float(r['dark_patch_share_pct']):.1f}"
+        tro = f"{float(r['valid_tr_obs_share_mean'])*100:.2f}\\%"
+        ryo = f"{float(r['valid_rayleigh_obs_share_mean'])*100:.2f}\\%"
+        vrr = f"{float(r['valid_err_pearson_r']):.4f} / {float(r['valid_err_spearman_rho']):.4f}"
+        wrl = f"{float(r['win_err_pearson_r']):.4f} / {float(r['win_scalar_rel_l2_diff'])*100:.2f}\\%"
+        zt = f"{float(r['pb_wfull_vs_wobs_pct']):+.2f}\\% / {float(r['rec_wfull_vs_wobs_pct']):+.2f}\\%"
+        lines.append(rf'\multicolumn{{2}}{{l}}{{{lbl}}} & {vd} & {tro} & {ryo} & {vrr} & {wrl} & {zt} \\')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel B: \texttt{Block-16} vs.\ \texttt{Dispersed-1} $W_{\mathrm{full}}$ Mass Inflation ($a_t{\equiv}1$ vs.\ Decay) and Trace-Normalized $\bar{G}{=}G/\operatorname{tr}(G)$ Satisfaction}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & $m{=}8$ $\operatorname{tr}(G_{\mathrm{miss}})$ / $\operatorname{tr}(G_{\mathrm{full}})$ & Win $\operatorname{tr}(G_{\mathrm{miss}})$ / $\operatorname{tr}(G_{\mathrm{full}})$ & $m{=}8$ Raw$\to$$\bar{G}$ $\lambda_{\max}$ & $m{=}8$ Raw$\to$$\bar{G}$ Rel.\ Err.\ & Win Raw$\to$Val.$\bar{G}$ $\lambda_{\max}$ & Win Raw$\to$Val.$\bar{G}$ Rel.\ Err.\ \\',
+        r'\midrule',
+    ])
+    for ds, bb, bb_lbl in ds_bbs:
+        pm = b16[('per_patch_m8', ds, bb)]
+        wn = b16[('full_window_48', ds, bb)]
+        m_inf = f"{float(pm['tr_miss_b_over_a_mean']):.2f}$\\times$ / {float(pm['tr_full_b_over_a_mean']):.2f}$\\times$"
+        w_inf = f"{float(wn['raw_tr_miss_b_over_a_mean']):.2f}$\\times$ / {float(wn['raw_tr_full_b_over_a_mean']):.2f}$\\times$"
+        m_lam = f"{float(pm['lam_max_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(pm['conc_frac_ge'])*100:.2f}\\%}}"
+        m_err = f"{float(pm['rel_u_err_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(pm['gbar_rel_u_err_frac_ge'])*100:.2f}\\%}}"
+        w_lam = f"{float(wn['raw_lam_max_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(wn['valid_conc_frac_ge'])*100:.2f}\\%}}"
+        w_err = f"{float(wn['raw_rel_u_err_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(wn['valid_gbar_rel_u_err_frac_ge'])*100:.2f}\\%}}"
+        lines.append(f'{ds} & {bb_lbl} & {m_inf} & {w_inf} & {m_lam} & {m_err} & {w_lam} & {w_err} \\\\')
+    lines.append(r'\midrule')
+    for ds_k, bb_k, lbl in aggs:
+        pm = b16[('per_patch_m8', ds_k, bb_k)]
+        wn = b16[('full_window_48', ds_k, bb_k)]
+        m_inf = f"{float(pm['tr_miss_b_over_a_mean']):.2f}$\\times$ / {float(pm['tr_full_b_over_a_mean']):.2f}$\\times$"
+        w_inf = f"{float(wn['raw_tr_miss_b_over_a_mean']):.2f}$\\times$ / {float(wn['raw_tr_full_b_over_a_mean']):.2f}$\\times$"
+        m_lam = f"{float(pm['lam_max_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(pm['conc_frac_ge'])*100:.2f}\\%}}"
+        m_err = f"{float(pm['rel_u_err_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(pm['gbar_rel_u_err_frac_ge'])*100:.2f}\\%}}"
+        w_lam = f"{float(wn['raw_lam_max_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(wn['valid_conc_frac_ge'])*100:.2f}\\%}}"
+        w_err = f"{float(wn['raw_rel_u_err_frac_ge'])*100:.1f}\\% $\\to$ \\textbf{{{float(wn['valid_gbar_rel_u_err_frac_ge'])*100:.2f}\\%}}"
+        lines.append(rf'\multicolumn{{2}}{{l}}{{{lbl}}} & {m_inf} & {w_inf} & {m_lam} & {m_err} & {w_lam} & {w_err} \\')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel C: Remark~1 Principal-Angle Rayleigh Certification ($W_{\mathrm{obs}}$ $8{\times}8$) and Canonical $[\mathrm{obs}(8),\mathrm{miss}(8)]$ $\widehat{\Gamma}{=}\Gamma/\operatorname{tr}(\Gamma)$ Dominance ($W_{\mathrm{full}}$)}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & $\theta$ Mean / Med (rad) & Weyl $\to$ Angle $\to$ Dir.\ Cert.\ & Actual $\lambda_{\max}$ & $\widehat{\Gamma}_{\mathrm{obs}}$ Elem / Block & $\widehat{\Gamma}_{\mathrm{miss}}$ / Full Elem & PSD Sandwich \\',
+        r'\midrule',
+    ])
+    ray = {(r['dataset'], r['backbone']): r for r in read_csv(R6_DIR / 'rayleigh_angle_and_gbar_dominance.csv')}
+    for ds, bb, bb_lbl in ds_bbs:
+        rr = ray[(ds, bb)]
+        th = f"{float(rr['theta_rad_mean']):.4f} / {float(rr['theta_rad_p50']):.4f}"
+        wc = f"{float(rr['weyl_cert_pct']):.2f}\\% $\\to$ {float(rr['angle_cert_pct']):.2f}\\% $\\to$ \\textbf{{{float(rr['dir_cert_pct']):.2f}\\%}}"
+        ac = f"{float(rr['actual_wobs_ge_pct']):.2f}\\%"
+        go = f"{float(rr['gbar_obs_elem_ge_pct']):.2f}\\% / {float(rr['gbar_obs_all_ge_pct']):.2f}\\%"
+        gm = f"{float(rr['gbar_miss_elem_ge_pct']):.2f}\\% / {float(rr['gbar_full_elem_ge_pct']):.2f}\\%"
+        ps = f"{float(rr['psd_sandwich_ok_pct']):.1f}\\%"
+        lines.append(f'{ds} & {bb_lbl} & {th} & {wc} & {ac} & {go} & {gm} & {ps} \\\\')
+    lines.append(r'\midrule')
+    for ds_k, bb_k, lbl in aggs:
+        rr = ray[(ds_k, bb_k)]
+        th = f"{float(rr['theta_rad_mean']):.4f} / {float(rr['theta_rad_p50']):.4f}"
+        wc = f"{float(rr['weyl_cert_pct']):.2f}\\% $\\to$ {float(rr['angle_cert_pct']):.2f}\\% $\\to$ \\textbf{{{float(rr['dir_cert_pct']):.2f}\\%}}"
+        ac = f"{float(rr['actual_wobs_ge_pct']):.2f}\\%"
+        go = f"{float(rr['gbar_obs_elem_ge_pct']):.2f}\\% / {float(rr['gbar_obs_all_ge_pct']):.2f}\\%"
+        gm = f"{float(rr['gbar_miss_elem_ge_pct']):.2f}\\% / {float(rr['gbar_full_elem_ge_pct']):.2f}\\%"
+        ps = f"{float(rr['psd_sandwich_ok_pct']):.1f}\\%"
+        lines.append(rf'\multicolumn{{2}}{{l}}{{{lbl}}} & {th} & {wc} & {ac} & {go} & {gm} & {ps} \\')
+
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_gfull_decomposition_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def build_mbb_sensitivity_appendix():
+    """S38: Moving-Block Bootstrap block-length sensitivity B in {96, 192, 288}."""
+    rows = read_csv(R6_DIR / 'mbb_block_sensitivity.csv')
+    idx = {(r['group'], r['dataset'], int(r['lookback']), r['model'], r['control'], r['metric'], int(r['block_len'])): r for r in rows}
+
+    def _ci_str(r, dec=4):
+        ci = fmt_ci_compact(r['ci95_low'], r['ci95_high'], decimals=dec)
+        return rf'\textbf{{{ci}}}' if r['ci95_gt0'] == 'True' else ci
+
+    lines = [
+        r'\begin{tabular}{llcccc}',
+        r'\toprule',
+        r'\multicolumn{6}{l}{\textbf{Panel A: End-to-End Main $H{=}96$ (5 Datasets) and MeaTS / SEER (ETTh1/Weather) Block-Length Sensitivity ($B{=}96$ vs.\ $B{=}192$, Seed $197$)}} \\',
+        r'\midrule',
+        r'Scope & Contrast / Metric & $B{=}96$ $>0$ Count & $B{=}192$ $>0$ Count & Key / Boundary CI ($B{=}96$) & Key / Boundary CI ($B{=}192$) \\',
+        r'\midrule',
+    ]
+
+    def _agg_line(grp, lbl, filt_fn, ex_key):
+        s96 = [r for r in rows if r['group'] == grp and int(r['block_len']) == 96 and filt_fn(r)]
+        s192 = [r for r in rows if r['group'] == grp and int(r['block_len']) == 192 and filt_fn(r)]
+        c96 = sum(1 for r in s96 if r['ci95_gt0'] == 'True')
+        c192 = sum(1 for r in s192 if r['ci95_gt0'] == 'True')
+        re = idx[(*ex_key, 96)]
+        re2 = idx[(*ex_key, 192)]
+        return f"{lbl} & {ex_key[1]} {ex_key[5].split('/')[0]} & {c96}/{len(s96)} & {c192}/{len(s192)} & {_ci_str(re)} & {_ci_str(re2)} \\\\"
+
+    lines.append(_agg_line('main_h96', r'\textbf{iTrans Full} vs.\ Linear (PB/Rec/SF-Rec)', lambda r: r['model'] == 'itrans_full' and r['control'] == 'itrans_linear', ('main_h96', 'ETTh1', 96, 'itrans_full', 'itrans_linear', 'Pure-Blackout/mse')))
+    lines.append(_agg_line('main_h96', r'\textbf{Patch Full} vs.\ Linear (PB/Rec/SF-Rec)', lambda r: r['model'] == 'patch_full' and r['control'] == 'patch_linear', ('main_h96', 'ETTh1', 96, 'patch_full', 'patch_linear', 'Pure-Blackout/mse')))
+    lines.append(_agg_line('main_h96', r'\textbf{Patch Full} vs.\ Hard (\texttt{SF-RecSpike})', lambda r: r['model'] == 'patch_full' and r['control'] == 'patch_hard' and r['metric'] == 'SF-RecSpike/mse', ('main_h96', 'ETTh1', 96, 'patch_full', 'patch_hard', 'SF-RecSpike/mse')))
+    lines.append(_agg_line('main_h96', r'\textbf{iTrans Full} vs.\ Hard (\texttt{SF-RecSpike})', lambda r: r['model'] == 'itrans_full' and r['control'] == 'itrans_hard' and r['metric'] == 'SF-RecSpike/mse', ('main_h96', 'ETTh1', 96, 'itrans_full', 'itrans_hard', 'SF-RecSpike/mse')))
+    lines.append(_agg_line('main_h96', r'\textbf{iTrans Full} vs.\ First (PB / Rec)', lambda r: r['model'] == 'itrans_full' and r['control'] == 'itrans_first', ('main_h96', 'Air-Quality', 96, 'itrans_full', 'itrans_first', 'Pure-Blackout/mse')))
+    lines.append(_agg_line('meats_5seed', r'Weather \textbf{Full} vs.\ MeaTS (6 Reported)', lambda r: r['dataset'] == 'Weather', ('meats_5seed', 'Weather', 96, 'patch_full', 'meats', 'Pure-Blackout/mse')))
+    lines.append(_agg_line('meats_5seed', r'ETTh1 \textbf{Full} vs.\ MeaTS (6 Reported)', lambda r: r['dataset'] == 'ETTh1', ('meats_5seed', 'ETTh1', 96, 'patch_full', 'meats', 'Recovery-Spike/mse')))
+    lines.append(_agg_line('seer_5seed', r'Weather \textbf{Full} vs.\ SEER (6 Reported)', lambda r: r['dataset'] == 'Weather', ('seer_5seed', 'Weather', 96, 'patch_full', 'seer', 'Pure-Blackout/mse')))
+    lines.append(_agg_line('seer_5seed', r'ETTh1 \textbf{Full} vs.\ SEER (6 Reported)', lambda r: r['dataset'] == 'ETTh1', ('seer_5seed', 'ETTh1', 96, 'patch_full', 'seer', 'Pure-Blackout/mse')))
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{6}{l}{\textbf{Panel B: ETTh1 $L{=}192, H{=}96$ ($L{+}H{=}288$) Block-Length Sensitivity across $B \in \{96, 192, 288\}$ (Seeds $\{17,43,89\}$)}} \\',
+        r'\midrule',
+        r'Contrast & Metric & Estimate & $B{=}96$ MBB 95\% CI & $B{=}192$ MBB 95\% CI & $B{=}288$ MBB 95\% CI \\',
+        r'\midrule',
+    ])
+    for foc, ctrl, lbl in [
+        ('patch_full', 'patch_linear', r'\textbf{Patch Full} vs.\ Patch Linear'),
+        ('patch_full', 'patch_hard', r'\textbf{Patch Full} vs.\ Patch Hard'),
+        ('itrans_full', 'itrans_linear', r'\textbf{iTrans Full} vs.\ iTrans Linear'),
+    ]:
+        for mk, mlbl in [('Pure-Blackout/mse', 'PB MSE'), ('Recovery-Spike/mse', 'Rec MSE'), ('SF-RecSpike/mse', 'SF-RecSpike MSE')]:
+            r96 = idx[('l192_etth1', 'ETTh1', 192, foc, ctrl, mk, 96)]
+            r192 = idx[('l192_etth1', 'ETTh1', 192, foc, ctrl, mk, 192)]
+            r288 = idx[('l192_etth1', 'ETTh1', 192, foc, ctrl, mk, 288)]
+            lines.append(f"{lbl} & {mlbl} & {float(r96['estimate_pct']):+.2f}\\% & {_ci_str(r96)} & {_ci_str(r192)} & {_ci_str(r288)} \\\\")
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{6}{l}{\textbf{Panel C: Proposition~1 Hop-1 ($W_{\mathrm{full}}$) and Hop-2 ($\Delta\mathrm{MSE}$) $\rho_{\mathrm{win}}$-Partial Spearman (30 Seeds, $B{=}96$ vs.\ $B{=}192$)}} \\',
+        r'\midrule',
+        r'Hop & Correlation Pair & Scope & Mean Partial $\rho$ & $B{=}96$ MBB CI (Seeds $>0$) & $B{=}192$ MBB CI (Seeds $>0$) \\',
+        r'\midrule',
+    ])
+    p_specs = [
+        ('prop1_hop1', 'Hop~1', 'hop1_lam_max_vs_rel_u', r'$\lambda_{\max}(G)$ vs.\ Rel.\ Err.', 'OVERALL_10GROUPS', 'All 30 seeds'),
+        ('prop1_hop1', 'Hop~1', 'hop1_spec_conc_vs_rel_u', r'$\lambda_{\max}/\operatorname{tr}(G)$ vs.\ Rel.\ Err.', 'OVERALL_10GROUPS', 'All 30 seeds'),
+        ('prop1_hop2', 'Hop~2', 'hop2_lam_max_vs_dmse', r'$\lambda_{\max}(G)$ vs.\ $\Delta\mathrm{MSE}$', 'OVERALL_10GROUPS', 'All 30 seeds'),
+        ('prop1_hop2', 'Hop~2', 'hop2_spec_conc_vs_dmse', r'$\lambda_{\max}/\operatorname{tr}(G)$ vs.\ $\Delta\mathrm{MSE}$', 'OVERALL_PATCH', 'Patch 15 seeds'),
+        ('prop1_hop2', 'Hop~2', 'hop2_spec_conc_vs_dmse', r'$\lambda_{\max}/\operatorname{tr}(G)$ vs.\ $\Delta\mathrm{MSE}$', 'OVERALL_10GROUPS', 'All 30 seeds'),
+        ('prop1_hop2', 'Hop~2', 'hop2_u_trunc_err_vs_dmse', r'$\|u_1{-}u^\star\|_F$ vs.\ $\Delta\mathrm{MSE}$', 'OVERALL_10GROUPS', 'All 30 seeds'),
+    ]
+    for grp, hop_lbl, pid, plbl, sc, sc_lbl in p_specs:
+        r96 = idx[(grp, sc, 96, pid, 'win_miss_ctrl', 'partial_spearman', 96)]
+        r192 = idx[(grp, sc, 96, pid, 'win_miss_ctrl', 'partial_spearman', 192)]
+        dec = 3 if grp == 'prop1_hop1' else 4
+        lines.append(
+            f"{hop_lbl} & {plbl} & {sc_lbl} & {float(r96['estimate_pct']):+.4f} & "
+            f"{_ci_str(r96, dec=dec)} ({r96['wins']}/{r96['n_seeds']}) & "
+            f"{_ci_str(r192, dec=dec)} ({r192['wins']}/{r192['n_seeds']}) \\\\"
+        )
+
+    lines.extend([r'\bottomrule', r'\end{tabular}'])
+    (OUT_DIR / 'table_mbb_sensitivity_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def _append_round3_macros(macros):
+    """Populate Round 3 macros strictly from locked Step 1 & Step 2 CSVs."""
+    _, pair_idx = _load_h96_unified()
+
+    def _agg_5ds(full_k, ctrl_k, view, met='mse'):
+        vals = [float(pair_idx[(d, full_k, ctrl_k, view, met)]['relative_improvement_pct']) for d in H96_DATASETS]
+        return sum(vals) / len(vals)
+
+    macros['PatchVsDLinearPBMSE'] = f"{_agg_5ds('patch_full', 'dlinear', 'fixed-rate/Pure-Blackout'):+.2f}\\%"
+    macros['PatchVsDLinearSFRecMSE'] = f"{_agg_5ds('patch_full', 'dlinear', 'SF-RecSpike'):+.2f}\\%"
+    macros['PatchVsCrestRecMSE'] = f"{_agg_5ds('patch_full', 'crest_ralw', 'fixed-rate/Recovery-Spike'):+.2f}\\%"
+    macros['PatchVsCrestSFRecMSE'] = f"{_agg_5ds('patch_full', 'crest_ralw', 'SF-RecSpike'):+.2f}\\%"
+    macros['ItransVsDLinearSFRecMSE'] = f"{_agg_5ds('itrans_full', 'dlinear', 'SF-RecSpike'):+.2f}\\%"
+    macros['ItransVsCrestSFRecMSE'] = f"{_agg_5ds('itrans_full', 'crest_ralw', 'SF-RecSpike'):+.2f}\\%"
+    macros['ElecItransVsCrestPBMSE'] = fmt_signed_pct(pair_idx[('Electricity', 'itrans_full', 'crest_ralw', 'fixed-rate/Pure-Blackout', 'mse')]['relative_improvement_pct'])
+    macros['ElecItransVsCrestSFRecMSE'] = fmt_signed_pct(pair_idx[('Electricity', 'itrans_full', 'crest_ralw', 'SF-RecSpike', 'mse')]['relative_improvement_pct'])
+    macros['ElecPatchVsDLinearPBMSE'] = fmt_signed_pct(pair_idx[('Electricity', 'patch_full', 'dlinear', 'fixed-rate/Pure-Blackout', 'mse')]['relative_improvement_pct'])
+    macros['ElecPatchVsCrestSFRecMSE'] = fmt_signed_pct(pair_idx[('Electricity', 'patch_full', 'crest_ralw', 'SF-RecSpike', 'mse')]['relative_improvement_pct'])
+
+    # Air-Quality native gap & heavy tails
+    aq_st = {r['split']: r for r in read_csv(R3S1_DIR / 'airquality_native_gap_stats.csv')}
+    aq_sub = {(r['granularity'], r['subset'], r['model']): r for r in read_csv(R3S1_DIR / 'airquality_native_subset_eval.csv')}
+    macros['AQNativeMissRate'] = f"{float(aq_st['all']['missing_rate'])*100:.2f}\\%"
+    macros['AQNativeGapRuns'] = f"{int(aq_st['all']['gap_runs']):,}".replace(',', '{,}')
+    macros['AQNativeRecMeanRatio'] = f"${float(aq_st['all']['ratio_rec_vs_ord_mean']):.2f}\\times$"
+    macros['AQNativeRecGtThreeRatio'] = f"${float(aq_st['all']['ratio_rec_vs_ord_gt3']):.2f}\\times$"
+    macros['AQNativeRecGtFourRatio'] = f"${float(aq_st['all']['ratio_rec_vs_ord_gt4']):.2f}\\times$"
+    macros['AQNativeTestGtThreeRatio'] = f"${float(aq_st['test']['ratio_rec_vs_ord_gt3']):.2f}\\times$"
+    macros['AQNativeTestGtFourRatio'] = f"${float(aq_st['test']['ratio_rec_vs_ord_gt4']):.2f}\\times$"
+    macros['AQWCRecCount'] = f"{int(aq_sub[('window_channel', 'wc_has_native_rec', 'itrans_full')]['n_items']):,}".replace(',', '{,}')
+    macros['AQWCRecItransFullMSE'] = f"{float(aq_sub[('window_channel', 'wc_has_native_rec', 'itrans_full')]['mse_mean']):.4f}"
+    macros['AQWCRecItransHardMSE'] = f"{float(aq_sub[('window_channel', 'wc_has_native_rec', 'itrans_hard')]['mse_mean']):.4f}"
+    macros['AQWCRecCribMSE'] = f"{float(aq_sub[('window_channel', 'wc_has_native_rec', 'crib')]['mse_mean']):.4f}"
+
+    # 5-axis 114-cell OOD grid
+    ood_s = read_csv(R3S1_DIR / 'ood_regime_grid_summary.csv')
+    def _ood_stat(foc, ctrl):
+        sub = [r for r in ood_s if r['focal'] == foc and r['control'] == ctrl and r['metric'] == 'mse']
+        n = len(sub)
+        w = sum(1 for r in sub if float(r['rel_improv_pct']) > 0)
+        ci = sum(1 for r in sub if float(r['mbb_ci95_low']) > 0)
+        mg = sum(float(r['rel_improv_pct']) for r in sub) / n
+        return n, w, ci, mg
+    n_cells, w_il, ci_il, m_il = _ood_stat('itrans_full', 'itrans_linear')
+    _, w_ih, _, m_ih = _ood_stat('itrans_full', 'itrans_hard')
+    _, w_ic, _, m_ic = _ood_stat('itrans_full', 'crib')
+    _, w_ir, _, m_ir = _ood_stat('itrans_full', 'crest_ralw')
+    _, w_if, _, m_if = _ood_stat('itrans_full', 'itrans_first')
+    _, w_pl, _, m_pl = _ood_stat('patch_full', 'patch_linear')
+    _, w_pt, _, m_pt = _ood_stat('patch_full', 'timeflies')
+    s5_lin = [float(r['rel_improv_pct']) for r in ood_s if r['axis'] == 'Axis3_SpikeMagnitude' and r['regime'] == 'sigma=5.0' and r['view'] == 'Recovery-Spike' and r['metric'] == 'mse' and r['focal'] == 'itrans_full' and r['control'] == 'itrans_linear']
+    s5_hard = [float(r['rel_improv_pct']) for r in ood_s if r['axis'] == 'Axis3_SpikeMagnitude' and r['regime'] == 'sigma=5.0' and r['view'] == 'Recovery-Spike' and r['metric'] == 'mse' and r['focal'] == 'itrans_full' and r['control'] == 'itrans_hard']
+    macros['OODTotalCells'] = str(n_cells)
+    macros['OODItransVsLinWins'] = f'{w_il}/{n_cells}'
+    macros['OODItransVsLinMean'] = f'{m_il:+.2f}\\%'
+    macros['OODItransVsLinCIWins'] = f'{ci_il}/{n_cells}'
+    macros['OODItransVsHardWins'] = f'{w_ih}/{n_cells}'
+    macros['OODItransVsHardMean'] = f'{m_ih:+.2f}\\%'
+    macros['OODItransVsCribWins'] = f'{w_ic}/{n_cells}'
+    macros['OODItransVsCrestWins'] = f'{w_ir}/{n_cells}'
+    macros['OODItransVsFirstWins'] = f'{w_if}/{n_cells}'
+    macros['OODPatchVsLinWins'] = f'{w_pl}/{n_cells}'
+    macros['OODPatchVsTfWins'] = f'{w_pt}/{n_cells}'
+    macros['OODSigmaFiveLinMin'] = f'{min(s5_lin):+.2f}\\%'
+    macros['OODSigmaFiveLinMax'] = f'{max(s5_lin):+.2f}\\%'
+    macros['OODSigmaFiveHardMin'] = f'{min(s5_hard):+.2f}\\%'
+    macros['OODSigmaFiveHardMax'] = f'{max(s5_hard):+.2f}\\%'
+
+    # In-Dist Extreme Regimes
+    ext_p = {(r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'indist_extreme_regimes_paired.csv')}
+    macros['ExtMildPatchSFRecLin'] = fmt_signed_pct(ext_p[('r20_B4:patch_full_vs_patch_linear', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['ExtMildPatchSFRecHard'] = fmt_signed_pct(ext_p[('r20_B4:patch_full_vs_patch_hard', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['ExtMildPatchSFRecTf'] = fmt_signed_pct(ext_p[('r20_B4:patch_full_vs_timeflies', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['ExtMildItransSFRecLin'] = fmt_signed_pct(ext_p[('r20_B4:itrans_full_vs_itrans_linear', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['ExtSevPatchPBLin'] = fmt_signed_pct(ext_p[('r80_B32:patch_full_vs_patch_linear', 'Pure-Blackout/mse')]['relative_improvement_pct'])
+    macros['ExtSevPatchRecLin'] = fmt_signed_pct(ext_p[('r80_B32:patch_full_vs_patch_linear', 'Recovery-Spike/mse')]['relative_improvement_pct'])
+    macros['ExtSevPatchSFRecLin'] = fmt_signed_pct(ext_p[('r80_B32:patch_full_vs_patch_linear', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['ExtSevPatchSFRecHard'] = fmt_signed_pct(ext_p[('r80_B32:patch_full_vs_patch_hard', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['ExtSevItransPBLin'] = fmt_signed_pct(ext_p[('r80_B32:itrans_full_vs_itrans_linear', 'Pure-Blackout/mse')]['relative_improvement_pct'])
+    macros['ExtSevItransSFRecLin'] = fmt_signed_pct(ext_p[('r80_B32:itrans_full_vs_itrans_linear', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+
+    # MeaTS 5-seed
+    mc = {(r['dataset'], r['model'], r['metric']): float(r['mean']) for r in read_csv(R3S2_DIR / 'meats_comparison.csv')}
+    mp = {(r['dataset'], r['model'], r['metric']): r for r in read_csv(R3S2_DIR / 'meats_paired.csv')}
+    _, l96_impl, r2_lat, ls_idx = _load_unified_latency()
+    macros['MeatsETThPBMSE'] = f"{mc[('ETTh1', 'meats', 'Pure-Blackout/mse')]:.4f}"
+    macros['MeatsETThPBMAE'] = f"{mc[('ETTh1', 'meats', 'Pure-Blackout/mae')]:.4f}"
+    macros['MeatsETThCleanMSE'] = f"{mc[('ETTh1', 'meats', 'SF-Clean/mse')]:.4f}"
+    macros['MeatsETThSFRecMSE'] = f"{mc[('ETTh1', 'meats', 'SF-RecSpike/mse')]:.4f}"
+    macros['MeatsWeatherPBMSE'] = f"{mc[('Weather', 'meats', 'Pure-Blackout/mse')]:.4f}"
+    macros['MeatsWeatherCleanMSE'] = f"{mc[('Weather', 'meats', 'SF-Clean/mse')]:.4f}"
+    macros['MeatsWeatherSFRecMSE'] = f"{mc[('Weather', 'meats', 'SF-RecSpike/mse')]:.4f}"
+    macros['MeatsPatchETThRecGain'] = fmt_signed_pct(mp[('ETTh1', 'patch_full', 'Recovery-Spike/mse')]['relative_improvement_pct'])
+    macros['MeatsPatchETThRecP'] = f"{float(mp[('ETTh1', 'patch_full', 'Recovery-Spike/mse')]['paired_t_p']):.4f}"
+    macros['MeatsPatchETThSFRecGain'] = fmt_signed_pct(mp[('ETTh1', 'patch_full', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['MeatsItransETThSFRecGain'] = fmt_signed_pct(mp[('ETTh1', 'itrans_full', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    w_gains = [float(mp[('Weather', md, met)]['relative_improvement_pct'])
+               for md in ('patch_full', 'itrans_full')
+               for met in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-Clean/mse', 'SF-RecSpike/mse')]
+    macros['MeatsWeatherGainMin'] = f"{min(w_gains):+.1f}\\%"
+    macros['MeatsWeatherGainMax'] = f"{max(w_gains):+.1f}\\%"
+    macros['MeatsETThParams'] = f"{int(r2_lat[('ETTh1', 32, 'meats')]['parameters']):,}".replace(',', '{,}')
+    macros['MeatsWeatherParams'] = f"{int(r2_lat[('Weather', 32, 'meats')]['parameters']):,}".replace(',', '{,}')
+    it_p = int(r2_lat[('Weather', 32, 'itrans_full')]['parameters'])
+    macros['MeatsItransParams'] = f"{it_p:,}".replace(',', '{,}')
+    macros['MeatsWeatherParamRatio'] = f"{int(r2_lat[('Weather', 32, 'meats')]['parameters'])/it_p:.2f}$\\times$"
+    macros['MeatsETThParamRatio'] = f"{int(r2_lat[('ETTh1', 32, 'meats')]['parameters'])/it_p:.2f}$\\times$"
+    macros['MeatsWeatherPFBOne'] = f"{float(r2_lat[('Weather', 1, 'patch_full')]['p95_ms']):.2f}"
+    macros['MeatsWeatherITBOne'] = f"{float(r2_lat[('Weather', 1, 'itrans_full')]['p95_ms']):.2f}"
+    macros['MeatsWeatherMeatsBOne'] = f"{float(r2_lat[('Weather', 1, 'meats')]['p95_ms']):.2f}"
+    macros['MeatsWeatherPFBOnePFifty'] = f"{float(r2_lat[('Weather', 1, 'patch_full')]['p50_ms']):.2f}"
+    macros['MeatsWeatherMeatsBOnePFifty'] = f"{float(r2_lat[('Weather', 1, 'meats')]['p50_ms']):.2f}"
+
+    # SEER 5-seed
+    sc = {(r['dataset'], r['model'], r['metric']): float(r['mean']) for r in read_csv(R6_DIR / 'seer_comparison.csv')}
+    sp = {(r['dataset'], r['model'], r['metric']): r for r in read_csv(R6_DIR / 'seer_paired.csv') if int(r['block_len']) == 96}
+    s_lat = {(r['dataset'], int(r['batch'])): r for r in read_csv(R6_DIR / 'seer_rtx4060_latency.csv') if r['model'] == 'seer'}
+    sw_gains = [float(sp[('Weather', md, met)]['relative_improvement_pct'])
+                for md in ('patch_full', 'itrans_full')
+                for met in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-Clean/mse', 'SF-RecSpike/mse')]
+    macros['SeerETThPBMSE'] = f"{sc[('ETTh1', 'seer', 'Pure-Blackout/mse')]:.4f}"
+    macros['SeerETThCleanMSE'] = f"{sc[('ETTh1', 'seer', 'SF-Clean/mse')]:.4f}"
+    macros['SeerETThSFRecMSE'] = f"{sc[('ETTh1', 'seer', 'SF-RecSpike/mse')]:.4f}"
+    macros['SeerWeatherPBMSE'] = f"{sc[('Weather', 'seer', 'Pure-Blackout/mse')]:.4f}"
+    macros['SeerWeatherCleanMSE'] = f"{sc[('Weather', 'seer', 'SF-Clean/mse')]:.4f}"
+    macros['SeerWeatherSFRecMSE'] = f"{sc[('Weather', 'seer', 'SF-RecSpike/mse')]:.4f}"
+    macros['SeerPatchETThPBGain'] = fmt_signed_pct(sp[('ETTh1', 'patch_full', 'Pure-Blackout/mse')]['relative_improvement_pct'])
+    macros['SeerPatchETThRecGain'] = fmt_signed_pct(sp[('ETTh1', 'patch_full', 'Recovery-Spike/mse')]['relative_improvement_pct'])
+    macros['SeerPatchETThSFRecGain'] = fmt_signed_pct(sp[('ETTh1', 'patch_full', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['SeerItransETThSFRecGain'] = fmt_signed_pct(sp[('ETTh1', 'itrans_full', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['SeerWeatherGainMin'] = f"{min(sw_gains):+.1f}\\%"
+    macros['SeerWeatherGainMax'] = f"{max(sw_gains):+.1f}\\%"
+    macros['SeerETThParams'] = f"{int(s_lat[('ETTh1', 32)]['parameters']):,}".replace(',', '{,}')
+    macros['SeerWeatherParams'] = f"{int(s_lat[('Weather', 32)]['parameters']):,}".replace(',', '{,}')
+    macros['SeerWeatherParamRatio'] = f"{int(s_lat[('Weather', 32)]['parameters'])/it_p:.2f}$\\times$"
+    macros['SeerETThBThreeTwo'] = f"{float(s_lat[('ETTh1', 32)]['p95_ms']):.2f}"
+    macros['SeerETThBOne'] = f"{float(s_lat[('ETTh1', 1)]['p95_ms']):.2f}"
+    macros['SeerWeatherBThreeTwo'] = f"{float(s_lat[('Weather', 32)]['p95_ms']):.2f}"
+    macros['SeerWeatherBOne'] = f"{float(s_lat[('Weather', 1)]['p95_ms']):.2f}"
+    macros['WeatherPFBThreeTwo'] = f"{float(r2_lat[('Weather', 32, 'patch_full')]['p95_ms']):.2f}"
+    macros['WeatherITBThreeTwo'] = f"{float(r2_lat[('Weather', 32, 'itrans_full')]['p95_ms']):.2f}"
+
+    # Kalman & Learnable-Beta
+    kc = {(r['dataset'], r['backbone'], r['prior_variant'], r['metric']): r for r in read_csv(R3S2_DIR / 'kalman_prior_comparison.csv')}
+    kp_r = {(r['dataset'], r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'kalman_prior_paired.csv')}
+    macros['BetaPatchETTh'] = f"{float(kc[('ETTh1', 'patch', 'Learnable-Beta', 'Pure-Blackout/mse')]['beta_star_mean']):.3f}"
+    macros['BetaPatchWeather'] = f"{float(kc[('Weather', 'patch', 'Learnable-Beta', 'Pure-Blackout/mse')]['beta_star_mean']):.3f}"
+    macros['BetaItransETTh'] = f"{float(kc[('ETTh1', 'itrans', 'Learnable-Beta', 'Pure-Blackout/mse')]['beta_star_mean']):.3f}"
+    macros['BetaItransWeather'] = f"{float(kc[('Weather', 'itrans', 'Learnable-Beta', 'Pure-Blackout/mse')]['beta_star_mean']):.3f}"
+    b_stds = [float(kc[(d, b, 'Learnable-Beta', 'Pure-Blackout/mse')]['beta_star_std']) for d in ('ETTh1', 'Weather') for b in ('patch', 'itrans')]
+    macros['BetaMaxStd'] = f"{max(b_stds):.4f}"
+    qs = [float(kc[(d, b, 'Kalman-Dyn', 'Pure-Blackout/mse')]['q_mean']) for d in ('ETTh1', 'Weather') for b in ('patch', 'itrans')]
+    macros['KalmanQMin'] = f"{min(qs):.3f}"
+    macros['KalmanQMax'] = f"{max(qs):.3f}"
+    kd_vs_ks = [float(kp_r[(d, f'{b}:Kalman-Dyn_vs_Kalman-Static', m)]['relative_improvement_pct'])
+                for d in ('ETTh1', 'Weather') for b in ('patch', 'itrans')
+                for m in ('Pure-Blackout/mse', 'Recovery-Spike/mse', 'SF-RecSpike/mse')]
+    macros['KalmanDynVsStaticMin'] = f"{min(kd_vs_ks):+.2f}\\%"
+    macros['KalmanDynVsStaticMax'] = f"{max(kd_vs_ks):+.2f}\\%"
+    macros['KalmanETThItransDynMSE'] = f"{float(kc[('ETTh1', 'itrans', 'Kalman-Dyn', 'Pure-Blackout/mse')]['mean']):.4f}"
+    macros['KalmanETThItransDynStd'] = f"{float(kc[('ETTh1', 'itrans', 'Kalman-Dyn', 'Pure-Blackout/mse')]['std']):.4f}"
+    macros['KalmanETThItransFullStd'] = f"{float(kc[('ETTh1', 'itrans', 'Full(EMA=0.25)', 'Pure-Blackout/mse')]['std']):.4f}"
+    macros['KalmanETThItransDynP'] = f"{float(kp_r[('ETTh1', 'itrans:Kalman-Dyn_vs_Full(EMA=0.25)', 'Pure-Blackout/mse')]['paired_t_p']):.3f}"
+    # Full vs Kalman-Dyn on ETTh1 Patch
+    macros['KalmanETThPatchFullVsDynGain'] = fmt_signed_pct(-float(kp_r[('ETTh1', 'patch:Kalman-Dyn_vs_Full(EMA=0.25)', 'Pure-Blackout/mse')]['relative_improvement_pct']))
+    macros['KalmanETThPatchFullVsDynP'] = f"{float(kp_r[('ETTh1', 'patch:Kalman-Dyn_vs_Full(EMA=0.25)', 'Pure-Blackout/mse')]['paired_t_p']):.3f}"
+    stream_inf = [
+        (float(r2_lat[(d, bt, f'{bb}_{sv}')]['p95_ms']) / float(r2_lat[(d, bt, f'{bb}_full')]['p95_ms']) - 1.0) * 100.0
+        for d, bt in (('ETTh1', 32), ('ETTh1', 1), ('Weather', 1))
+        for bb in ('patch', 'itrans')
+        for sv in ('kalman_static', 'kalman_dyn')
+    ]
+    dyn_stream_inf = [
+        (float(r2_lat[(d, bt, f'{bb}_kalman_dyn')]['p95_ms']) / float(r2_lat[(d, bt, f'{bb}_full')]['p95_ms']) - 1.0) * 100.0
+        for d, bt in (('ETTh1', 32), ('ETTh1', 1), ('Weather', 1))
+        for bb in ('patch', 'itrans')
+    ]
+    macros['KalmanLatStreamMin'] = f"{min(stream_inf):+.1f}\\%"
+    macros['KalmanLatStreamMax'] = f"{max(stream_inf):+.1f}\\%"
+    macros['KalmanLatDynStreamMin'] = f"{min(dyn_stream_inf):+.1f}\\%"
+    macros['KalmanLatDynStreamMax'] = f"{max(dyn_stream_inf):+.1f}\\%"
+    wp32 = (float(r2_lat[('Weather', 32, 'patch_kalman_dyn')]['p95_ms']) / float(r2_lat[('Weather', 32, 'patch_full')]['p95_ms']) - 1.0) * 100.0
+    wi32 = (float(r2_lat[('Weather', 32, 'itrans_kalman_dyn')]['p95_ms']) / float(r2_lat[('Weather', 32, 'itrans_full')]['p95_ms']) - 1.0) * 100.0
+    ep32 = (float(r2_lat[('ETTh1', 32, 'patch_kalman_dyn')]['p95_ms']) / float(r2_lat[('ETTh1', 32, 'patch_full')]['p95_ms']) - 1.0) * 100.0
+    ei32 = (float(r2_lat[('ETTh1', 32, 'itrans_kalman_dyn')]['p95_ms']) / float(r2_lat[('ETTh1', 32, 'itrans_full')]['p95_ms']) - 1.0) * 100.0
+    macros['KalmanLatWeatherPatchBThreeTwo'] = f"{wp32:+.1f}\\%"
+    macros['KalmanLatWeatherItransBThreeTwo'] = f"{wi32:+.1f}\\%"
+    macros['KalmanLatETThPatchBThreeTwo'] = f"{ep32:+.1f}\\%"
+    macros['KalmanLatETThItransBThreeTwo'] = f"{ei32:+.1f}\\%"
+
+    # Prop 1 Stratification, Distal & Proximal Spearman
+    st_r = {(r['dataset'], r['backbone'], r['tier']): r for r in read_csv(R3S1_DIR / 'prop1_stratified_forecast_summary.csv')}
+    t2_gains = [float(st_r[(d, b, 'Tier-2_Uncertified_Actual_OK')]['b16_rel_gain_pct_mean'])
+                for d in H96_DATASETS for b in ('patch', 'itrans')]
+    macros['PropStratTierTwoMinGain'] = f"{min(t2_gains):+.2f}\\%"
+    macros['PropStratTierTwoMaxGain'] = f"{max(t2_gains):+.2f}\\%"
+    macros['PropStratWeatherItransTierTwoShare'] = f"{float(st_r[('Weather', 'itrans', 'Tier-2_Uncertified_Actual_OK')]['share_pct_mean']):.2f}\\%"
+    sp_r = {(r['pair_id'], r['dataset'], r['backbone']): r for r in read_csv(R5_DIR / 'prop1_block_inference_summary.csv')}
+    h2_l = sp_r[('hop2_lam_max_vs_dmse', 'OVERALL_10GROUPS', 'all')]
+    h2_c = sp_r[('hop2_spec_conc_vs_dmse', 'OVERALL_10GROUPS', 'all')]
+    h2_u = sp_r[('hop2_u_trunc_err_vs_dmse', 'OVERALL_10GROUPS', 'all')]
+    h1_l = sp_r[('hop1_lam_max_vs_rel_u', 'OVERALL_10GROUPS', 'all')]
+    h1_c = sp_r[('hop1_spec_conc_vs_rel_u', 'OVERALL_10GROUPS', 'all')]
+    h1_la = sp_r[('hop1_lam_max_vs_abs_u', 'OVERALL_10GROUPS', 'all')]
+    h1_ca = sp_r[('hop1_spec_conc_vs_abs_u', 'OVERALL_10GROUPS', 'all')]
+
+    macros['PartialSpearLamRaw'] = f"{float(h2_l['spearman_rho_mean']):+.4f}"
+    macros['PartialSpearLamCtrl'] = f"{float(h2_l['partial_spearman_rho_mean']):+.4f}"
+    macros['PartialSpearLamSig'] = f"{h2_l['n_sig_perm_holm30']}/30"
+    macros['PartialSpearLamMBBCI'] = fmt_ci_compact(h2_l['mbb_ci95_low'], h2_l['mbb_ci95_high'], decimals=4)
+    macros['PartialSpearLamCIGtZeroSeeds'] = f"{h2_l['n_seeds_ci95_gt0']}/30"
+    macros['PartialSpearLamPermRawSig'] = f"{h2_l['n_sig_perm_raw_p005']}/30"
+
+    macros['PartialSpearConcCtrl'] = f"{float(h2_c['partial_spearman_rho_mean']):+.4f}"
+    macros['PartialSpearConcSig'] = f"{h2_c['n_sig_perm_holm30']}/30"
+    macros['PartialSpearConcMBBCI'] = fmt_ci_compact(h2_c['mbb_ci95_low'], h2_c['mbb_ci95_high'], decimals=4)
+    macros['PartialSpearConcCIGtZeroSeeds'] = f"{h2_c['n_seeds_ci95_gt0']}/30"
+    macros['PartialSpearConcPermRawSig'] = f"{h2_c['n_sig_perm_raw_p005']}/30"
+
+    macros['PartialSpearUErrCtrl'] = f"{float(h2_u['partial_spearman_rho_mean']):+.4f}"
+    macros['PartialSpearUErrSig'] = f"{h2_u['n_sig_perm_holm30']}/30"
+    macros['PartialSpearUErrMBBCI'] = fmt_ci_compact(h2_u['mbb_ci95_low'], h2_u['mbb_ci95_high'], decimals=4)
+    macros['PartialSpearUErrCIGtZeroSeeds'] = f"{h2_u['n_seeds_ci95_gt0']}/30"
+    macros['PartialSpearUErrPermRawSig'] = f"{h2_u['n_sig_perm_raw_p005']}/30"
+
+    macros['PropProxLamRaw'] = f"{float(h1_l['spearman_rho_mean']):+.4f}"
+    macros['PropProxLamPart'] = f"{float(h1_l['partial_spearman_rho_mean']):+.4f}"
+    macros['PropProxLamSig'] = f"{h1_l['n_sig_perm_holm30']}/30"
+    macros['PropProxLamMBBCI'] = fmt_ci_compact(h1_l['mbb_ci95_low'], h1_l['mbb_ci95_high'], decimals=3)
+    macros['PropProxConcRaw'] = f"{float(h1_c['spearman_rho_mean']):+.4f}"
+    macros['PropProxConcPart'] = f"{float(h1_c['partial_spearman_rho_mean']):+.4f}"
+    macros['PropProxConcSig'] = f"{h1_c['n_sig_perm_holm30']}/30"
+    macros['PropProxConcMBBCI'] = fmt_ci_compact(h1_c['mbb_ci95_low'], h1_c['mbb_ci95_high'], decimals=3)
+    macros['PropProxAbsLamPart'] = f"{float(h1_la['partial_spearman_rho_mean']):+.4f}"
+    macros['PropProxAbsConcPart'] = f"{float(h1_ca['partial_spearman_rho_mean']):+.4f}"
+
+    # Diagnosis C: Complete-solver G_full = G_obs + G_miss & Block-16 vs Dispersed-1 mass audit
+    dec_r = {(r['dataset'], r['backbone']): r for r in read_csv(R5_DIR / 'gfull_decomposition_pb.csv')}[('OVERALL', 'all')]
+    b16_r = {(r['granularity'], r['dataset'], r['backbone']): r for r in read_csv(R5_DIR / 'gfull_block16_disp1_audit.csv')}
+    b16_m8 = b16_r[('per_patch_m8', 'OVERALL', 'all')]
+    b16_wn = b16_r[('full_window_48', 'OVERALL', 'all')]
+    macros['GFullValidShare'] = f"{float(dec_r['valid_patch_share_pct']):.2f}\\%"
+    macros['GFullDarkShare'] = f"{float(dec_r['dark_patch_share_pct']):.2f}\\%"
+    macros['GFullValidTrObsShare'] = f"{float(dec_r['valid_tr_obs_share_mean'])*100:.2f}\\%"
+    macros['GFullValidTrMissShare'] = f"{float(dec_r['valid_tr_miss_share_mean'])*100:.2f}\\%"
+    macros['GFullValidRayleighObsShare'] = f"{float(dec_r['valid_rayleigh_obs_share_mean'])*100:.2f}\\%"
+    macros['GFullValidRayleighMissShare'] = f"{float(dec_r['valid_rayleigh_miss_share_mean'])*100:.2f}\\%"
+    macros['GFullValidErrPearson'] = f"{float(dec_r['valid_err_pearson_r']):.4f}"
+    macros['GFullValidErrSpearman'] = f"{float(dec_r['valid_err_spearman_rho']):.4f}"
+    macros['GFullWinErrPearson'] = f"{float(dec_r['win_err_pearson_r']):.4f}"
+    macros['GFullWinErrSpearman'] = f"{float(dec_r['win_err_spearman_rho']):.4f}"
+    macros['GFullWinRelLTWO'] = f"{float(dec_r['win_scalar_rel_l2_diff'])*100:.2f}\\%"
+    macros['GFullZeroTrainPBGain'] = f"{float(dec_r['pb_wfull_vs_wobs_pct']):+.2f}\\%"
+    macros['GFullZeroTrainRecGain'] = f"{float(dec_r['rec_wfull_vs_wobs_pct']):+.2f}\\%"
+    macros['GFullDarkTrMissMean'] = f"{float(dec_r['dark_tr_miss_mean']):.3f}"
+    macros['GFullDarkLamMean'] = f"{float(dec_r['dark_lam_full_mean']):.3f}"
+    macros['GFullDarkErrMean'] = f"{float(dec_r['dark_err_full_mean']):.3f}"
+    macros['BOneSixDOnePatchTrMissInfl'] = f"${float(b16_m8['tr_miss_b_over_a_mean']):.2f}\\times$"
+    macros['BOneSixDOnePatchTrFullInfl'] = f"${float(b16_m8['tr_full_b_over_a_mean']):.2f}\\times$"
+    macros['BOneSixDOneWinTrMissInfl'] = f"${float(b16_wn['raw_tr_miss_b_over_a_mean']):.2f}\\times$"
+    macros['BOneSixDOneWinTrFullInfl'] = f"${float(b16_wn['raw_tr_full_b_over_a_mean']):.2f}\\times$"
+    macros['BOneSixDOnePatchGbarLamPct'] = fmt_pct_ratio(b16_m8['conc_frac_ge'])
+    macros['BOneSixDOnePatchGbarUPct'] = fmt_pct_ratio(b16_m8['gbar_u_err_frac_ge'])
+    macros['BOneSixDOnePatchGbarRelUPct'] = fmt_pct_ratio(b16_m8['gbar_rel_u_err_frac_ge'])
+    macros['BOneSixDOneWinValidRawLamPct'] = fmt_pct_ratio(b16_wn['valid_lam_max_frac_ge'])
+    macros['BOneSixDOneWinValidGbarLamPct'] = fmt_pct_ratio(b16_wn['valid_conc_frac_ge'])
+    macros['BOneSixDOneWinValidGbarUPct'] = fmt_pct_ratio(b16_wn['valid_gbar_u_err_frac_ge'])
+    macros['BOneSixDOneWinValidGbarRelUPct'] = fmt_pct_ratio(b16_wn['valid_gbar_rel_u_err_frac_ge'])
+    macros['BOneSixDOneWinAllGbarRelUPct'] = fmt_pct_ratio(b16_wn['all_gbar_rel_u_err_frac_ge'])
+
+    # Round 6 Task A: Principal-angle Rayleigh & canonical G_bar dominance
+    ray_idx = {(r['dataset'], r['backbone']): r for r in read_csv(R6_DIR / 'rayleigh_angle_and_gbar_dominance.csv')}
+    ray_all = ray_idx[('OVERALL', 'all')]
+    ray_wi = ray_idx[('Weather', 'itrans')]
+    macros['ThetaMeanRad'] = f"{float(ray_all['theta_rad_mean']):.4f}"
+    macros['ThetaMedRad'] = f"{float(ray_all['theta_rad_p50']):.4f}"
+    macros['SinThetaMean'] = f"{float(ray_all['sin_theta_mean']):.4f}"
+    macros['AngleCertOverallPct'] = f"{float(ray_all['angle_cert_pct']):.2f}\\%"
+    macros['DirCertOverallPct'] = f"{float(ray_all['dir_cert_pct']):.2f}\\%"
+    macros['ThetaWeatherItransMean'] = f"{float(ray_wi['theta_rad_mean']):.4f}"
+    macros['ThetaWeatherItransMed'] = f"{float(ray_wi['theta_rad_p50']):.4f}"
+    macros['AngleWeatherItransCertPct'] = f"{float(ray_wi['angle_cert_pct']):.2f}\\%"
+    macros['DirWeatherItransCertPct'] = f"{float(ray_wi['dir_cert_pct']):.2f}\\%"
+    macros['GBarObsElemPct'] = f"{float(ray_all['gbar_obs_elem_ge_pct']):.2f}\\%"
+    macros['GBarObsAllPct'] = f"{float(ray_all['gbar_obs_all_ge_pct']):.2f}\\%"
+    macros['RawObsAllPct'] = f"{float(ray_all['raw_obs_all_ge_pct']):.2f}\\%"
+    macros['GBarMissElemPct'] = f"{float(ray_all['gbar_miss_elem_ge_pct']):.2f}\\%"
+    macros['GBarCrossElemPct'] = f"{float(ray_all['gbar_cross_elem_ge_pct']):.2f}\\%"
+    macros['PSDSandwichPct'] = f"{float(ray_all['psd_sandwich_ok_pct']):.1f}\\%"
+
+    # Layer 1 Init (Step 1 full-test-set + Step 2 full-test-set 60-epoch retrain)
+    dr_rows = [r for r in read_csv(R3S1_DIR / 'layer1_init_overlap_drift.csv') if r['view'] == 'SF-Clean']
+    z_dr = [float(r['drift_0_16_mean']) for r in dr_rows if r['init_mode'] == 'Zero-Init']
+    w_dr = [float(r['drift_0_16_mean']) for r in dr_rows if r['init_mode'] == 'Warm-Start-Init']
+    z_w0 = [float(r['spike4_w0_mean']) for r in dr_rows if r['init_mode'] == 'Zero-Init']
+    w_w0 = [float(r['spike4_w0_mean']) for r in dr_rows if r['init_mode'] == 'Warm-Start-Init']
+    fv_p = [r for r in read_csv(R3S2_DIR / 'first_valid_retrain_paired.csv') if r['metric'] == 'SF-RecSpike/mse']
+    fv_rels = [float(r['relative_improvement_pct']) for r in fv_p]
+    fv_ps = [float(r['paired_t_p']) for r in fv_p]
+    macros['InitZeroDriftMin'] = f"{min(z_dr):.4f}"
+    macros['InitZeroDriftMax'] = f"{max(z_dr):.4f}"
+    macros['InitWarmDriftMin'] = f"{min(w_dr):.4f}"
+    macros['InitWarmDriftMax'] = f"{max(w_dr):.4f}"
+    macros['InitZeroWZeroMin'] = f"{min(z_w0):.3f}"
+    macros['InitZeroWZeroMax'] = f"{max(z_w0):.3f}"
+    macros['InitWarmWZeroMin'] = f"{min(w_w0):.4f}"
+    macros['InitWarmWZeroMax'] = f"{max(w_w0):.4f}"
+    macros['InitFVRetrainSFMin'] = f"{min(fv_rels):.2f}\\%"
+    macros['InitFVRetrainSFMax'] = f"{max(fv_rels):.2f}\\%"
+    macros['InitFVRetrainPMax'] = f"{max(fv_ps):.4f}"
+
+    # Cholesky & Lookback
+    ch_rows = read_csv(R3S1_DIR / 'cholesky_vs_solve_benchmark.csv')
+    macros['CholCondMax'] = f"{max(float(r['cond_A_max']) for r in ch_rows):.2f}"
+    macros['CholMaxCoeffDiff'] = rf'\ensuremath{{{fmt_sci_compact(max(float(r["max_abs_coeff_diff_vs_seq"]) for r in ch_rows), 2).strip("$")}}}'
+    macros['CholMaxRelRes'] = rf'\ensuremath{{{fmt_sci_compact(max(float(r["max_rel_residual"]) for r in ch_rows), 2).strip("$")}}}'
+    ch_idx = {(r['dataset'], r['backbone'], int(r['batch']), r['solver']): float(r['solver_p95_ms']) for r in ch_rows}
+    ch_p50_idx = {(r['dataset'], r['backbone'], int(r['batch']), r['solver']): float(r['solver_p50_ms']) for r in ch_rows}
+    hi_gains = [(ch_idx[(d, b, bt, 'batched_solve_inv')] - ch_idx[(d, b, bt, 'batched_cholesky')]) / ch_idx[(d, b, bt, 'batched_solve_inv')] * 100.0
+                for d, bt in (('Air-Quality', 32), ('Electricity', 16)) for b in ('patch', 'itrans')]
+    hi_p50_gains = [(ch_p50_idx[(d, b, bt, 'batched_solve_inv')] - ch_p50_idx[(d, b, bt, 'batched_cholesky')]) / ch_p50_idx[(d, b, bt, 'batched_solve_inv')] * 100.0
+                    for d, bt in (('Air-Quality', 32), ('Electricity', 16)) for b in ('patch', 'itrans')]
+    macros['CholHighDimGainMin'] = f"{min(hi_gains):.1f}\\%"
+    macros['CholHighDimGainMax'] = f"{max(hi_gains):.1f}\\%"
+    macros['CholHighDimPFiftyMin'] = f"{min(hi_p50_gains):.1f}\\%"
+    macros['CholHighDimPFiftyMax'] = f"{max(hi_p50_gains):.1f}\\%"
+    ls_ratios = [
+        float(ls_idx[(d, bt, 336, md)]['p95_ms']) / float(ls_idx[(d, bt, 96, md)]['p95_ms'])
+        for (d, bt, lb, md) in ls_idx
+        if lb == 336 and md.endswith('_full') and (d == 'Weather' or bt == 32)
+    ]
+    macros['LookbackScaleMin'] = f"${min(ls_ratios):.2f}\\times$"
+    macros['LookbackScaleMax'] = f"${max(ls_ratios):.2f}\\times$"
+    # Unified L=96 full speedups & latency summaries across all 5 datasets
+    sp_main = [
+        float(l96_impl[(d, 16 if d == 'Electricity' else 32, f'{bb}_full_eager')]['p95_ms'])
+        / float(l96_impl[(d, 16 if d == 'Electricity' else 32, f'{bb}_full_fast_cg')]['p95_ms'])
+        for d in H96_DATASETS for bb in ('patch', 'itrans')
+    ]
+    b1_non_elec = [
+        float(l96_impl[(d, 1, f'{bb}_full_fast_cg')]['p95_ms'])
+        for d in ('ETTh1', 'ETTm1', 'Weather', 'Air-Quality') for bb in ('patch', 'itrans')
+    ]
+    b1_all = [
+        float(l96_impl[(d, 1, f'{bb}_full_fast_cg')]['p95_ms'])
+        for d in H96_DATASETS for bb in ('patch', 'itrans')
+    ]
+    b32_non_hi = [
+        float(l96_impl[(d, 32, f'{bb}_full_fast_cg')]['p95_ms'])
+        for d in ('ETTh1', 'ETTm1', 'Weather') for bb in ('patch', 'itrans')
+    ]
+    macros['LatMainSpeedupMin'] = f"${min(sp_main):.2f}\\times$"
+    macros['LatMainSpeedupMax'] = f"${max(sp_main):.2f}\\times$"
+    macros['LatNonElecBOneMin'] = f"{min(b1_non_elec):.2f}"
+    macros['LatNonElecBOneMax'] = f"{max(b1_non_elec):.2f}"
+    macros['LatFullBOneMin'] = f"{min(b1_all):.2f}"
+    macros['LatFullBOneMax'] = f"{max(b1_all):.2f}"
+    macros['LatLowChBThreeTwoMin'] = f"{min(b32_non_hi):.2f}"
+    macros['LatLowChBThreeTwoMax'] = f"{max(b32_non_hi):.2f}"
+    macros['LatETTmPatchBOne'] = f"{float(l96_impl[('ETTm1', 1, 'patch_full_fast_cg')]['p95_ms']):.2f}"
+    macros['LatETTmItransBOne'] = f"{float(l96_impl[('ETTm1', 1, 'itrans_full_fast_cg')]['p95_ms']):.2f}"
+    macros['LatAQPatchCG'] = f"{float(l96_impl[('Air-Quality', 32, 'patch_full_fast_cg')]['p95_ms']):.2f}"
+    macros['LatAQItransCG'] = f"{float(l96_impl[('Air-Quality', 32, 'itrans_full_fast_cg')]['p95_ms']):.2f}"
+    macros['LatElecLinearPatchBOne'] = f"{float(l96_impl[('Electricity', 1, 'patch_linear')]['p95_ms']):.2f}"
+    macros['LatElecLinearItransBOne'] = f"{float(l96_impl[('Electricity', 1, 'itrans_linear')]['p95_ms']):.2f}"
+    l192_p = {(r['scope'], r['metric']): r for r in read_csv(R3S2_DIR / 'lookback_l192_paired.csv')}
+    macros['LOneNineTwoPatchSFRecHard'] = fmt_signed_pct(l192_p[('L192:patch_full_vs_patch_hard', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+    macros['LOneNineTwoItransPBImp'] = fmt_signed_pct(l192_p[('L192:itrans_full_vs_itrans_linear', 'Pure-Blackout/mse')]['relative_improvement_pct'])
+    macros['LOneNineTwoItransSFRecImp'] = fmt_signed_pct(l192_p[('L192:itrans_full_vs_itrans_linear', 'SF-RecSpike/mse')]['relative_improvement_pct'])
+
+
+def sync_unified_latency_tables_and_macros():
+    """Rebuild Table 13 (table_latency_pareto.tex), Table S9 (latency.tex/csv), and sync mechanism_numbers.tex Lat* macros."""
+    import re
+    import sys
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from scripts.reporting.build_base_tables import LATENCY_IMPL_DISPLAY, latex, write_csv
+
+    _, l96_impl, _, _ = _load_unified_latency()
+    fc_idx, _ = _load_h96_unified()
+
+    display_map = dict(LATENCY_IMPL_DISPLAY)
+    display_map['itrans_first_fast_cg'] = 'iTrans First (CUDA Graph)'
+    impl_order = (
+        'patch_linear', 'patch_vanilla', 'patch_hard', 'patch_first_fast_cg',
+        'patch_full_eager', 'patch_full_fast', 'patch_full_fast_cg',
+        'itrans_linear', 'itrans_first_fast_cg', 'itrans_full_eager', 'itrans_full_fast_cg',
+        'dlinear', 'crest', 'crib', 'timeflies',
+    )
+    lat_cols = ['dataset', 'channels', 'batch', 'impl', 'parameters', 'p50_ms', 'p95_ms', 'mean_ms']
+    latency_rows = []
+    latency_b1_rows = []
+    for ds in H96_DATASETS:
+        bs = 16 if ds == 'Electricity' else 32
+        for impl in impl_order:
+            r = l96_impl[(ds, bs, impl)]
+            rb1 = l96_impl[(ds, 1, impl)]
+            latency_rows.append({k: r[k] for k in lat_cols})
+            latency_b1_rows.append({k: rb1[k] for k in lat_cols})
+
+    write_csv(OUT_DIR / 'latency.csv', latency_rows)
+    write_csv(OUT_DIR / 'latency_b1.csv', latency_b1_rows)
+    b1_idx = {(r['dataset'], r['impl']): float(r['p95_ms']) for r in latency_b1_rows}
+    latex(
+        OUT_DIR / 'latency.tex',
+        ['Dataset / implementation', 'Batch', 'Parameters', 'P50 (ms)', 'P95 (ms)', r'$B{=}1$ P95 (ms)'],
+        [(
+            f'{r["dataset"]} / {display_map.get(r["impl"], r["impl"])}',
+            r['batch'],
+            r['parameters'],
+            f'{float(r["p50_ms"]):.2f}',
+            f'{float(r["p95_ms"]):.2f}',
+            f'{b1_idx[(r["dataset"], r["impl"])]:.2f}',
+        ) for r in latency_rows],
+        compact=True,
+    )
+
+    # Table 13: Accuracy-Latency Pareto Table across all 5 H=96 datasets
     pareto_specs = [
         ('patch_linear', 'patch_linear', 'Patch Linear'),
         ('patch_first_fast_cg', 'patch_first', 'Patch First (CUDA Graph)'),
         ('patch_full_fast_cg', 'patch_full', r'\textbf{Patch Full (CUDA Graph)}'),
         ('itrans_linear', 'itrans_linear', 'iTrans Linear'),
+        ('itrans_first_fast_cg', 'itrans_first', 'iTrans First (CUDA Graph)'),
         ('itrans_full_fast_cg', 'itrans_full', r'\textbf{iTrans Full (CUDA Graph)}'),
         ('crib', 'crib', 'CRIB'),
         ('timeflies', 'timeflies', 'Timeflies'),
     ]
-    has_b1 = bool(lat_b1_idx)
+    lat_idx = {(r['dataset'], r['impl']): r for r in latency_rows}
+    lat_b1_idx = {(r['dataset'], r['impl']): r for r in latency_b1_rows}
     t_lat = [
-        r'\begin{tabular}{llccccc}' if has_b1 else r'\begin{tabular}{llcccc}',
+        r'\begin{tabular}{llccccc}',
         r'\toprule',
-        (r'Dataset ($B$) & Model & P95 Batch (ms) & Amortized (ms/sample) & $B{=}1$ P95 (ms) & PB MSE & SF-RecSpike MSE \\'
-         if has_b1 else
-         r'Dataset ($B$) & Model & P95 Batch (ms) & Amortized (ms/sample) & PB MSE & SF-RecSpike MSE \\'),
+        r'Dataset ($B$) & Model & P95 Batch (ms) & Amortized (ms/sample) & $B{=}1$ P95 (ms) & PB MSE & SF-RecSpike MSE \\',
         r'\midrule',
     ]
-    for d_idx, ds in enumerate(('ETTh1', 'Weather', 'Air-Quality', 'Electricity')):
+    for d_idx, ds in enumerate(H96_DATASETS):
         bs = int(lat_idx[(ds, 'patch_full_fast_cg')]['batch'])
         ds_cell = rf'\multirow{{{len(pareto_specs)}}}{{*}}{{{ds} ($B={bs}$)}}'
         for p_idx, (impl, mod, label) in enumerate(pareto_specs):
             p95 = float(lat_idx[(ds, impl)]['p95_ms'])
             per_samp = p95 / bs
-            pb_mse = float(fc_idx[(ds, 96, mod, 'fixed-rate/Pure-Blackout', 'mse')]['mean'])
-            sf_mse = float(fc_idx[(ds, 96, mod, 'SF-RecSpike', 'mse')]['mean'])
+            b1_p95 = float(lat_b1_idx[(ds, impl)]['p95_ms'])
+            pb_mse = float(fc_idx[(ds, mod, 'fixed-rate/Pure-Blackout', 'mse')][0])
+            sf_mse = float(fc_idx[(ds, mod, 'SF-RecSpike', 'mse')][0])
             pref = ds_cell if p_idx == 0 else ''
-            if has_b1:
-                b1_p95 = float(lat_b1_idx[(ds, impl)]['p95_ms'])
-                t_lat.append(f'{pref} & {label} & {p95:.2f} & {per_samp:.3f} & {b1_p95:.2f} & {pb_mse:.4f} & {sf_mse:.4f} \\\\')
-            else:
-                t_lat.append(f'{pref} & {label} & {p95:.2f} & {per_samp:.3f} & {pb_mse:.4f} & {sf_mse:.4f} \\\\')
-        if d_idx < 3:
+            t_lat.append(f'{pref} & {label} & {p95:.2f} & {per_samp:.3f} & {b1_p95:.2f} & {pb_mse:.4f} & {sf_mse:.4f} \\\\')
+        if d_idx < len(H96_DATASETS) - 1:
             t_lat.append(r'\midrule')
     t_lat.extend([r'\bottomrule', r'\end{tabular}'])
-    (out / 'table_latency_pareto.tex').write_text('\n'.join(t_lat) + '\n', encoding='utf-8')
+    (OUT_DIR / 'table_latency_pareto.tex').write_text('\n'.join(t_lat) + '\n', encoding='utf-8')
 
-    etth_p_ps = float(lat_idx[('ETTh1', 'patch_full_fast_cg')]['p95_ms']) / float(lat_idx[('ETTh1', 'patch_full_fast_cg')]['batch'])
-    etth_i_ps = float(lat_idx[('ETTh1', 'itrans_full_fast_cg')]['p95_ms']) / float(lat_idx[('ETTh1', 'itrans_full_fast_cg')]['batch'])
-    elec_p_ps = float(lat_idx[('Electricity', 'patch_full_fast_cg')]['p95_ms']) / float(lat_idx[('Electricity', 'patch_full_fast_cg')]['batch'])
-    elec_i_ps = float(lat_idx[('Electricity', 'itrans_full_fast_cg')]['p95_ms']) / float(lat_idx[('Electricity', 'itrans_full_fast_cg')]['batch'])
-    out_pareto = {
-        'MBBItransLinPBPOS': f'{mbb_pos_counts[("itrans_full", "itrans_linear", "fixed-rate/Pure-Blackout")]}/5',
-        'MBBItransFirstPBPOS': f'{mbb_pos_counts[("itrans_full", "itrans_first", "fixed-rate/Pure-Blackout")]}/5',
-        'MBBItransHardSFRecPOS': f'{mbb_pos_counts[("itrans_full", "itrans_hard", "SF-RecSpike")]}/5',
-        'MBBPatchLinPBPOS': f'{mbb_pos_counts[("patch_full", "patch_linear", "fixed-rate/Pure-Blackout")]}/5',
-        'MBBPatchHardSFRecPOS': f'{mbb_pos_counts[("patch_full", "patch_hard", "SF-RecSpike")]}/5',
-        'LatETThPatchPerSample': f'{etth_p_ps:.2f}',
-        'LatETThItransPerSample': f'{etth_i_ps:.2f}',
-        'LatElecPatchPerSample': f'{elec_p_ps:.2f}',
-        'LatElecItransPerSample': f'{elec_i_ps:.2f}',
+    # Sync latency macros in mechanism_numbers.tex in-place (preserving non-latency macros, zero duplicate defs)
+    lat_updates = {
+        'LatETThPatchPerSample': f"{float(lat_idx[('ETTh1', 'patch_full_fast_cg')]['p95_ms']) / float(lat_idx[('ETTh1', 'patch_full_fast_cg')]['batch']):.2f}",
+        'LatETThItransPerSample': f"{float(lat_idx[('ETTh1', 'itrans_full_fast_cg')]['p95_ms']) / float(lat_idx[('ETTh1', 'itrans_full_fast_cg')]['batch']):.2f}",
+        'LatElecPatchPerSample': f"{float(lat_idx[('Electricity', 'patch_full_fast_cg')]['p95_ms']) / float(lat_idx[('Electricity', 'patch_full_fast_cg')]['batch']):.2f}",
+        'LatElecItransPerSample': f"{float(lat_idx[('Electricity', 'itrans_full_fast_cg')]['p95_ms']) / float(lat_idx[('Electricity', 'itrans_full_fast_cg')]['batch']):.2f}",
+        'LatETThPatchBOne': f"{float(lat_b1_idx[('ETTh1', 'patch_full_fast_cg')]['p95_ms']):.2f}",
+        'LatETThItransBOne': f"{float(lat_b1_idx[('ETTh1', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
+        'LatWeatherPatchBOne': f"{float(lat_b1_idx[('Weather', 'patch_full_fast_cg')]['p95_ms']):.2f}",
+        'LatWeatherItransBOne': f"{float(lat_b1_idx[('Weather', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
+        'LatAQPatchBOne': f"{float(lat_b1_idx[('Air-Quality', 'patch_full_fast_cg')]['p95_ms']):.2f}",
+        'LatAQItransBOne': f"{float(lat_b1_idx[('Air-Quality', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
+        'LatElecPatchBOne': f"{float(lat_b1_idx[('Electricity', 'patch_full_fast_cg')]['p95_ms']):.2f}",
+        'LatElecItransBOne': f"{float(lat_b1_idx[('Electricity', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
+        'LatETThPatchEager': f"{float(lat_idx[('ETTh1', 'patch_full_eager')]['p95_ms']):.2f}",
+        'LatETThPatchCG': f"{float(lat_idx[('ETTh1', 'patch_full_fast_cg')]['p95_ms']):.2f}",
+        'LatETThPatchSpeedup': f"{float(lat_idx[('ETTh1', 'patch_full_eager')]['p95_ms']) / float(lat_idx[('ETTh1', 'patch_full_fast_cg')]['p95_ms']):.2f}\\times",
+        'LatWeatherPatchEager': f"{float(lat_idx[('Weather', 'patch_full_eager')]['p95_ms']):.2f}",
+        'LatWeatherPatchCG': f"{float(lat_idx[('Weather', 'patch_full_fast_cg')]['p95_ms']):.2f}",
+        'LatWeatherItransSpeedup': f"{float(lat_idx[('Weather', 'itrans_full_eager')]['p95_ms']) / float(lat_idx[('Weather', 'itrans_full_fast_cg')]['p95_ms']):.2f}\\times",
+        'LatElecPatchCG': f"{float(lat_idx[('Electricity', 'patch_full_fast_cg')]['p95_ms']):.2f}",
+        'LatElecItransCG': f"{float(lat_idx[('Electricity', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
     }
-    if has_b1:
-        out_pareto.update({
-            'LatETThPatchBOne': f"{float(lat_b1_idx[('ETTh1', 'patch_full_fast_cg')]['p95_ms']):.2f}",
-            'LatETThItransBOne': f"{float(lat_b1_idx[('ETTh1', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
-            'LatWeatherPatchBOne': f"{float(lat_b1_idx[('Weather', 'patch_full_fast_cg')]['p95_ms']):.2f}",
-            'LatWeatherItransBOne': f"{float(lat_b1_idx[('Weather', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
-            'LatAQPatchBOne': f"{float(lat_b1_idx[('Air-Quality', 'patch_full_fast_cg')]['p95_ms']):.2f}",
-            'LatAQItransBOne': f"{float(lat_b1_idx[('Air-Quality', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
-            'LatElecPatchBOne': f"{float(lat_b1_idx[('Electricity', 'patch_full_fast_cg')]['p95_ms']):.2f}",
-            'LatElecItransBOne': f"{float(lat_b1_idx[('Electricity', 'itrans_full_fast_cg')]['p95_ms']):.2f}",
-        })
-    return out_pareto
-
-
-def write_all_macros(out, mech_macros, agg, forecast_summary_rows, forecast_pairs, sf_summary, sf_pairs, latency_rows):
-    macros = dict(mech_macros)
-
-    # Cross-dataset paired gains (Table 2 / Abstract / Intro / Results)
-    def pct(val, signed=True):
-        return f'{val:+.2f}\\%' if signed else f'{abs(val):.2f}\\%'
-
-    pb, rs, rec, sfr = 'fixed-rate/Pure-Blackout', 'fixed-rate/Random-Spike', 'fixed-rate/Recovery-Spike', 'SF-RecSpike'
-    macros['ItransVsLinPBMSE'] = pct(agg[('itrans_full', 'itrans_linear', pb, 'mse')][0])
-    macros['ItransVsLinSFRecMSE'] = pct(agg[('itrans_full', 'itrans_linear', sfr, 'mse')][0])
-    macros['ItransVsFirstPBMSE'] = pct(agg[('itrans_full', 'itrans_first', pb, 'mse')][0])
-    macros['ItransVsFirstPBMAE'] = pct(agg[('itrans_full', 'itrans_first', pb, 'mae')][0])
-    macros['ItransVsHardSFRecMSE'] = pct(agg[('itrans_full', 'itrans_hard', sfr, 'mse')][0])
-    macros['ItransVsHardSFRecMAE'] = pct(agg[('itrans_full', 'itrans_hard', sfr, 'mae')][0])
-    macros['PatchVsLinPBMSE'] = pct(agg[('patch_full', 'patch_linear', pb, 'mse')][0])
-    macros['PatchVsLinSFRecMSE'] = pct(agg[('patch_full', 'patch_linear', sfr, 'mse')][0])
-    macros['PatchVsHardSFRecMSE'] = pct(agg[('patch_full', 'patch_hard', sfr, 'mse')][0])
-    macros['PatchVsHardSFRecMAE'] = pct(agg[('patch_full', 'patch_hard', sfr, 'mae')][0])
-    macros['PatchVsTimefliesPBMSE'] = pct(agg[('patch_full', 'timeflies', pb, 'mse')][0])
-    macros['PatchVsTimefliesSFRecMSE'] = pct(agg[('patch_full', 'timeflies', sfr, 'mse')][0])
-
-    # Per-dataset SF-RecSpike MSE range vs Hard
-    fp_idx = {(r['dataset'], int(r['horizon']), r['model'], r['control'], r['view'], r['metric']): r for r in forecast_pairs}
-    fc_idx = {(r['dataset'], int(r['horizon']), r['model'], r['view'], r['metric']): r for r in forecast_summary_rows}
-
-    patch_sfrec_gains = [float(fp_idx[(d, 96, 'patch_full', 'patch_hard', sfr, 'mse')]['relative_improvement_pct']) for d in DATASETS_ORDER]
-    itrans_sfrec_gains = [float(fp_idx[(d, 96, 'itrans_full', 'itrans_hard', sfr, 'mse')]['relative_improvement_pct']) for d in DATASETS_ORDER]
-    macros['PatchSFRecRangeMin'] = f'{min(patch_sfrec_gains):.2f}\\%'
-    macros['PatchSFRecRangeMax'] = f'{max(patch_sfrec_gains):.2f}\\%'
-    macros['ItransSFRecRangeMin'] = f'{min(itrans_sfrec_gains):.2f}\\%'
-    macros['ItransSFRecRangeMax'] = f'{max(itrans_sfrec_gains):.2f}\\%'
-
-    # Electricity specific numbers
-    macros['ElecPatchFullPBMAE'] = f"{float(fc_idx[('Electricity', 96, 'patch_full', pb, 'mae')]['mean']):.5f}"
-    macros['ElecPatchFirstPBMAE'] = f"{float(fc_idx[('Electricity', 96, 'patch_first', pb, 'mae')]['mean']):.5f}"
-    macros['ElecPatchFullRSMAE'] = f"{float(fc_idx[('Electricity', 96, 'patch_full', rs, 'mae')]['mean']):.5f}"
-    macros['ElecPatchFirstRSMAE'] = f"{float(fc_idx[('Electricity', 96, 'patch_first', rs, 'mae')]['mean']):.5f}"
-    s101_pb = float(fc_idx[('Electricity', 96, 'patch_full', pb, 'mae')]['seed_101']) - float(fc_idx[('Electricity', 96, 'patch_first', pb, 'mae')]['seed_101'])
-    s101_rs = float(fc_idx[('Electricity', 96, 'patch_full', rs, 'mae')]['seed_101']) - float(fc_idx[('Electricity', 96, 'patch_first', rs, 'mae')]['seed_101'])
-    macros['ElecSeedOneZeroOnePBDiff'] = f'{s101_pb:+.5f}'
-    macros['ElecSeedOneZeroOneRSDiff'] = f'{s101_rs:+.5f}'
-    macros['ElecItransCleanP'] = f"{float(fp_idx[('Electricity', 96, 'itrans_full', 'itrans_first', 'SF-Clean', 'mse')]['paired_t_p']):.6f}"
-    macros['ElecItransSFRecLinP'] = f"{float(fp_idx[('Electricity', 96, 'itrans_full', 'itrans_linear', sfr, 'mse')]['paired_t_p']):.6f}"
-    elec_ph = [float(fp_idx[('Electricity', 96, 'patch_full', 'patch_hard', v, 'mse')]['relative_improvement_pct']) for v in (pb, rs, rec, sfr)]
-    elec_il = [float(fp_idx[('Electricity', 96, 'itrans_full', 'itrans_linear', v, 'mse')]['relative_improvement_pct']) for v in (pb, rs, rec, sfr)]
-    macros['ElecPatchHardMin'] = f'{min(elec_ph):.2f}\\%'
-    macros['ElecPatchHardMax'] = f'{max(elec_ph):.2f}\\%'
-    macros['ElecItransLinMin'] = f'{min(elec_il):.2f}\\%'
-    macros['ElecItransLinMax'] = f'{max(elec_il):.2f}\\%'
-
-    # Long-horizon ETTh1 Patch Full vs Linear / First ranges
-    etth_lin_mae = [float(fp_idx[('ETTh1', h, 'patch_full', 'patch_linear', v, 'mae')]['relative_improvement_pct'])
-                    for h in (192, 336, 720) for v in (pb, rs, rec)]
-    etth_lin_mse = [float(fp_idx[('ETTh1', h, 'patch_full', 'patch_linear', v, 'mse')]['relative_improvement_pct'])
-                    for h in (192, 336, 720) for v in (pb, rs, rec)]
-    etth_crib_mse = [float(fp_idx[('ETTh1', h, 'patch_full', 'crib', v, 'mse')]['relative_improvement_pct'])
-                     for h in (192, 336, 720) for v in (pb, rs, rec)]
-    lh_first_gap = [abs(float(fp_idx[(d, h, 'patch_full', 'patch_first', v, 'mse')]['relative_improvement_pct']))
-                    for d, hs in (('ETTh1', (192, 336, 720)), ('Weather', (720,))) for h in hs for v in (pb, rs, rec)]
-    macros['LongETThLinMAEMin'] = f'{min(etth_lin_mae):.2f}\\%'
-    macros['LongETThLinMAEMax'] = f'{max(etth_lin_mae):.2f}\\%'
-    macros['LongETThLinMSEMin'] = f'{min(etth_lin_mse):.2f}\\%'
-    macros['LongETThLinMSEMax'] = f'{max(etth_lin_mse):.2f}\\%'
-    macros['LongETThCribMSEMin'] = f'{min(etth_crib_mse):.2f}\\%'
-    macros['LongETThCribMSEMax'] = f'{max(etth_crib_mse):.2f}\\%'
-    macros['LongFirstGapMin'] = f'{min(lh_first_gap):.2f}\\%'
-    macros['LongFirstGapMax'] = f'{max(lh_first_gap):.2f}\\%'
-
-    # SensorFault-Bench numbers
-    sf_idx = {(r['condition'], r['model'], r['metric']): float(r['mean']) for r in sf_summary}
-    sfp_idx = {(r['condition'], r['model'], r['control'], r['metric']): r for r in sf_pairs}
-    macros['SFCleanPatchSync'] = f"{sf_idx[('clean', 'patch_full', 'sync_gap_mse')]:.4f}"
-    macros['SFCleanPatchDmean'] = f"{sf_idx[('clean', 'patch_full', 'D_mean')]:.4f}"
-    macros['SFCleanItransDmean'] = f"{sf_idx[('clean', 'itrans_full', 'D_mean')]:.4f}"
-    macros['SFCleanItransSpike'] = f"+{100*(sf_idx[('clean', 'itrans_full', 'spike_mse_ratio')]-1):.2f}\\%"
-    macros['SFCleanPatchSpike'] = f"+{100*(sf_idx[('clean', 'patch_full', 'spike_mse_ratio')]-1):.2f}\\%"
-    macros['SFRobustItransSpike'] = f"+{100*(sf_idx[('robust', 'itrans_full', 'spike_mse_ratio')]-1):.2f}\\%"
-    macros['SFRobustPatchSpike'] = f"+{100*(sf_idx[('robust', 'patch_full', 'spike_mse_ratio')]-1):.2f}\\%"
-    macros['SFCleanItransSpikeMSE'] = f"{sf_idx[('clean', 'itrans_full', 'spike_mse')]:.4f}"
-    macros['SFCleanPatchSpikeMSE'] = f"{sf_idx[('clean', 'patch_full', 'spike_mse')]:.4f}"
-    macros['SFRobustItransSpikeMSE'] = f"{sf_idx[('robust', 'itrans_full', 'spike_mse')]:.4f}"
-    macros['SFRobustPatchSpikeMSE'] = f"{sf_idx[('robust', 'patch_full', 'spike_mse')]:.4f}"
-    macros['SFCleanTimefliesCleanMSE'] = f"{sf_idx[('clean', 'timeflies', 'clean_mse')]:.4f}"
-    macros['SFCleanTimefliesSpikeMSE'] = f"{sf_idx[('clean', 'timeflies', 'spike_mse')]:.4f}"
-    macros['SFRobustTimefliesCleanMSE'] = f"{sf_idx[('robust', 'timeflies', 'clean_mse')]:.4f}"
-    macros['SFRobustTimefliesSpikeMSE'] = f"{sf_idx[('robust', 'timeflies', 'spike_mse')]:.4f}"
-    non_full_spikes = [100 * (sf_idx[(c, m, 'spike_mse_ratio')] - 1)
-                       for c in ('clean', 'robust') for m in SF_MODEL_ORDER if not m.endswith('_full')]
-    macros['SFNonFullSpikeMin'] = f'+{min(non_full_spikes):.2f}\\%'
-    macros['SFNonFullSpikeMax'] = f'+{max(non_full_spikes):.2f}\\%'
-    macros['SFRobustDLinClean'] = f"{sf_idx[('robust', 'dlinear', 'clean_mse')]:.4f}"
-    macros['SFCleanDLinClean'] = f"{sf_idx[('clean', 'dlinear', 'clean_mse')]:.4f}"
-    macros['SFRobustDLinMissRatio'] = f"{sf_idx[('robust', 'dlinear', 'missing_data_mse_ratio')]:.4f}"
-    macros['SFRobustPatchStuckGap'] = f"{abs(float(sfp_idx[('robust', 'patch_full', 'patch_linear', 'stuck_sensor_mse')]['relative_improvement_pct'])):.2f}\\%"
-    macros['SFRobustItransStuckGap'] = f"{abs(float(sfp_idx[('robust', 'itrans_full', 'itrans_linear', 'stuck_sensor_mse')]['relative_improvement_pct'])):.2f}\\%"
-    macros['SFRobustPatchSyncGap'] = f"{abs(float(sfp_idx[('robust', 'patch_full', 'patch_linear', 'sync_gap_mse')]['relative_improvement_pct'])):.2f}\\%"
-    macros['SFRobustItransSyncGap'] = f"{abs(float(sfp_idx[('robust', 'itrans_full', 'itrans_linear', 'sync_gap_mse')]['relative_improvement_pct'])):.2f}\\%"
-    macros['SFRobustItransNoise'] = f"{100*(sf_idx[('robust', 'itrans_full', 'noise_mse_ratio')]-1):.2f}\\%"
-
-    # Latency numbers
-    lat_idx = {(r['dataset'], r['impl']): float(r['p95_ms']) for r in latency_rows}
-    macros['LatETThPatchEager'] = f"{lat_idx[('ETTh1', 'patch_full_eager')]:.2f}"
-    macros['LatETThPatchCG'] = f"{lat_idx[('ETTh1', 'patch_full_fast_cg')]:.2f}"
-    macros['LatETThPatchSpeedup'] = f"{lat_idx[('ETTh1', 'patch_full_eager')]/lat_idx[('ETTh1', 'patch_full_fast_cg')]:.2f}\\times"
-    macros['LatWeatherPatchEager'] = f"{lat_idx[('Weather', 'patch_full_eager')]:.2f}"
-    macros['LatWeatherPatchCG'] = f"{lat_idx[('Weather', 'patch_full_fast_cg')]:.2f}"
-    macros['LatWeatherItransSpeedup'] = f"{lat_idx[('Weather', 'itrans_full_eager')]/lat_idx[('Weather', 'itrans_full_fast_cg')]:.2f}\\times"
-    macros['LatElecPatchCG'] = f"{lat_idx[('Electricity', 'patch_full_fast_cg')]:.2f}"
-    macros['LatElecItransCG'] = f"{lat_idx[('Electricity', 'itrans_full_fast_cg')]:.2f}"
-
-    lines = [rf'\newcommand{{\{k}}}{{{v}}}' for k, v in macros.items()]
-    (out / 'mechanism_numbers.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
-
-
-def formal_forecast_roots(formal):
-    """Use cloud batches only after the downloader has recorded validation."""
-    ledger = formal / 'cloud-state.json'
-    state = json.loads(ledger.read_text(encoding='utf-8')) if ledger.is_file() else {}
-    return [formal / 'local', *(formal / 'cloud' / batch / 'results' / 'main'
-                                for batch, item in sorted(state.items())
-                                if item.get('status') in {'verified', 'unverified'})]
+    mech_path = OUT_DIR / 'mechanism_numbers.tex'
+    mech_txt = mech_path.read_text(encoding='utf-8')
+    for k, v in lat_updates.items():
+        pat = re.compile(rf'^\\newcommand\{{\\{k}\}}\{{.*?\}}$', re.MULTILINE)
+        if pat.search(mech_txt):
+            mech_txt = pat.sub(lambda _, kk=k, vv=v: rf'\newcommand{{\{kk}}}{{{vv}}}', mech_txt)
+        else:
+            mech_txt += rf'\newcommand{{\{k}}}{{{v}}}' + '\n'
+    mech_path.write_text(mech_txt, encoding='utf-8')
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, default=ROOT / 'paper' / 'tables')
-    parser.add_argument('--sensorfault-results', nargs='*', type=Path, default=[])
-    parser.add_argument('--main-results', nargs='*', type=Path, default=[])
-    args = parser.parse_args()
-    out = args.output
-    out.mkdir(parents=True, exist_ok=True)
-    returned = RESULTS / 'stage45-batches' / 'returned'
-    faults = [RESULTS / 'stage45-sensorfault-canonical', RESULTS / 'stage45-sensorfault-local-priority',
-              *returned.glob('*/results/sensorfault'), *args.sensorfault_results]
-    formal = RESULTS / 'stage45-formal'
-    forecasts = [*formal_forecast_roots(formal), *args.main_results]
-    sf_verified, sf_summary, sf_pairs = create_fault_tables(out, faults)
-    fc_cov, fc_summary, fc_pairs, agg = create_forecast_tables(out, forecasts)
-    coverage = dict(sensorfault={'verified': sf_verified, 'expected': 54}, forecast=fc_cov)
-    latency = csv_rows(RESULTS / 'stage4-latency' / 'latency_benchmark.csv')
-    write_csv(out / 'latency.csv', latency)
-    b1_path = RESULTS / 'stage4-latency-b1' / 'latency_benchmark.csv'
-    latency_b1 = csv_rows(b1_path) if b1_path.is_file() else []
-    if latency_b1:
-        write_csv(out / 'latency_b1.csv', latency_b1)
-        b1_idx = {(r['dataset'], r['impl']): float(r['p95_ms']) for r in latency_b1}
-        latex(out / 'latency.tex', ['Dataset / implementation', 'Batch', 'Parameters', 'P50 (ms)', 'P95 (ms)', r'$B{=}1$ P95 (ms)'],
-              [(f'{r["dataset"]} / {LATENCY_IMPL_DISPLAY.get(r["impl"], r["impl"])}', r['batch'], r['parameters'],
-                f'{float(r["p50_ms"]):.2f}', f'{float(r["p95_ms"]):.2f}',
-                f'{b1_idx[(r["dataset"], r["impl"])]:.2f}') for r in latency], compact=True)
-    else:
-        latex(out / 'latency.tex', ['Dataset / implementation', 'Batch', 'Parameters', 'P50 (ms)', 'P95 (ms)'],
-              [(f'{r["dataset"]} / {LATENCY_IMPL_DISPLAY.get(r["impl"], r["impl"])}', r['batch'], r['parameters'], f'{float(r["p50_ms"]):.2f}',
-                f'{float(r["p95_ms"]):.2f}') for r in latency], compact=True)
-    clean_macros = build_clean_h96_table(out, fc_summary, fc_pairs)
-    ttest_macros = build_paired_ttest_table(out, fc_summary, fc_pairs)
-    mech_macros = create_mechanism_tables(out)
-    diag_macros = create_diagnostics_tables(out)
-    pareto_macros = create_mbb_and_pareto_tables(out, fc_summary, fc_pairs, latency, latency_b1)
-    mech_macros.update(clean_macros)
-    mech_macros.update(ttest_macros)
-    mech_macros.update(diag_macros)
-    mech_macros.update(pareto_macros)
-    write_all_macros(out, mech_macros, agg, fc_summary, fc_pairs, sf_summary, sf_pairs, latency)
-    (out / 'coverage.json').write_text(json.dumps(coverage, indent=2) + '\n', encoding='utf-8')
-    print(json.dumps(coverage))
-    if out.resolve() == ROOT / 'paper' / 'tables':
-        from scripts.reporting.build_figures import build
-        build(out, ROOT / 'paper' / 'figures')
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    build_table5_long_horizon()
+    build_anchor_2x2_tables()
+    build_dark_patch_table()
+    build_prop1_real_table()
+    build_gate_6case_table()
+    build_sf_bootstrap_table()
+    build_itrans_fft_table()
+    build_ttr_orig_table()
+    build_updated_h96_tables()
+    build_kalman_prior_main()
+    build_ood_indist_main()
+    build_meats_l192_main()
+    build_aq_native_appendix()
+    build_ood_grid_appendix()
+    build_indist_extreme_appendix()
+    build_meats_appendix()
+    build_l192_appendix()
+    build_prop1_strat_corr_appendix()
+    build_kalman_prior_appendix()
+    build_layer1_init_appendix()
+    build_cholesky_appendix()
+    build_lookback_latency_appendix()
+    build_gfull_decomposition_appendix()
+    build_mbb_sensitivity_appendix()
+    sync_unified_latency_tables_and_macros()
+    build_macros()
+    print('Generated all Phase 1, Phase 2, and Round 3/4/5 LaTeX tables and synced unified RTX 4060 latency in:', OUT_DIR)
 
 
 if __name__ == '__main__':

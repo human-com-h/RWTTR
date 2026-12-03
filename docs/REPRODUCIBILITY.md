@@ -1,27 +1,25 @@
-# Reproducibility Guide for Prior-Anchored RW-TTR
+# Reproducibility Guide — Prior-Anchored RW-TTR (*Neural Networks* Submission)
 
-This document specifies the software environment, datasets, deterministic non-date random seeds, hardware/runtime footprint, verification checks for all **527 formal trials** (`422` Task 3 + `54` Task 2 + `51` Task 1) plus **12 end-to-end solver control trials** (isolated under `results/stage5-e2e-solver/`), and the single-command pipeline that regenerates every CSV table, LaTeX fragment, macro, vector figure, and compiled PDF in the manuscript.
+This guide documents the software stack, chronological dataset splits, fixed non-date random seeds, accounting across all **764 end-to-end training runs**, zero-training mechanistic/spectral/statistical audits, and exact commands to regenerate all manuscript tables (`Tables 1–14`, `Tables S1–S38`), LaTeX macros, and vector figures (`Figure_1.pdf`–`Figure_6.pdf`).
 
 ---
 
-## 1. Environment and Dependencies
+## 1. Environment and Verification
 
-Run all commands from the repository root.
+Run all commands from the repository root (`RWTTR/`).
 
-- **Python & Core Libraries**: Python 3.10+, PyTorch 2.2.2 (CUDA 12.1), NumPy, SciPy, pandas, matplotlib.
-- **LaTeX Toolchain**: `pdflatex` (MiKTeX or TeX Live) with standard packages (`lmodern`, `amsmath`, `amssymb`, `amsthm`, `booktabs`, `longtable`, `multirow`, `makecell`, `graphicx`, `xcolor`, `algorithm`, `algpseudocode`, `hyperref`).
-- **Unit Verification**: Verify operator causality, exact dual vs. primal ridge agreement, FP16 autocast safety, damped carrier isolation, and zero-initial-precision checks before running experiments:
+- **Python & Core Libraries**: Python 3.10+, PyTorch 2.2.2+ (CUDA 12.1 tested), NumPy >= 1.26.0, SciPy >= 1.11.0, pandas >= 2.1.0, matplotlib >= 3.8.0. See `requirements.txt`.
+- **LaTeX Toolchain**: `pdflatex` + `bibtex` (MiKTeX or TeX Live) with Elsevier `cas-dc.cls`.
+- **FP32 Ridge Solvers**: All dual Gram linear systems (`G + c I`, `torch.linalg.solve` / batched `torch.linalg.cholesky` + `torch.cholesky_solve`) execute strictly inside `torch.autocast(..., enabled=False)` in `float32` (never `torch.linalg.inv`).
+- **Offline Unit Verification (44 Tests)**:
 
 ```bash
 python -m unittest discover -s tests -v
-# or: pytest -q tests/
 ```
 
 ---
 
-## 2. Datasets, Splits, and Preprocessing
-
-Place raw data archives under `data/`:
+## 2. Datasets, Splits, and Leakage Prevention
 
 | Dataset | Filename under `data/` | Channels `C` | Cadence | Chronological Split | Test Windows (`H=96`) | Source |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -31,127 +29,71 @@ Place raw data archives under `data/`:
 | Beijing Air-Quality | `beijing_air_quality.zip` | 72 | 1 hour | 70 / 10 / 20% | 6,917 | UCI #501 (Zhang et al. 2017) |
 | Electricity | `electricity.csv` | 321 | 1 hour | 70 / 10 / 20% | 5,165 | UCI ElectricityLoadDiagrams |
 
-- **Long-horizon valid rolling test windows**: ETTh1 has `2,689` (`H=192`), `2,545` (`H=336`), and `2,161` (`H=720`); Weather has `10,348` (`H=192`), `10,204` (`H=336`), and `9,820` (`H=720`).
-- **Leakage prevention**: Channel-wise standardization uses only valid observations from the chronological training segment. Perturbations are applied exclusively to lookback inputs (`L=96`, `P=16`). On Beijing Air-Quality, native missing targets are masked out of both training loss and evaluation metrics. Each run records exact data SHA-256 hashes, split boundaries, and window counts inside its `config.json`.
+- **Long-horizon rolling windows**: ETTh1 provides `2,689` (`H=192`), `2,545` (`H=336`), and `2,161` (`H=720`); Weather provides `10,348`, `10,204`, and `9,820`. Lookback `L=192` uses matched rolling bounds.
+- **Leakage controls**: Channel-wise standardization is fit strictly on valid training observations; missingness and recovery perturbations apply only to lookback inputs (`L in {96, 192}`). On Beijing Air-Quality, native missing targets are excluded from both training loss and evaluation metrics (`MeaTS` also enforces masked RevIN over observed timestamps only).
 
 ---
 
-## 3. Deterministic Non-Date Random Seeds
+## 3. Fixed Non-Date Random Seeds
 
-All random seeds are fixed non-date integers (no calendar dates or timestamps are ever used as seeds or identifiers):
+No calendar dates or wall-clock timestamps are used as seeds or trial identifiers:
 
-| Component | Fixed Seed(s) | Scope / Derivation |
+| Component | Fixed Seed(s) | Usage |
 | :--- | :--- | :--- |
-| Core `H=96` training seeds | `17, 43, 89, 101, 137` | All 12 models on ETTh1, ETTm1, Weather, Air-Quality; 10 models on Electricity |
-| 3-seed subset | `17, 43, 89` | Electricity `dlinear` & `crest_ralw` (`H=96`); all long-horizon (`H in {192, 336, 720}`); Task 1; Task 2 |
-| Training disturbance RNG stream | `[seed, dataset_id, 50, 16]` | Passed to `np.random.SeedSequence` (50% missing rate, `B=16` burst length) |
-| Validation & test disturbance base seed | `131` | Split IDs `1` (val) and `2` (test), deterministically derived per dataset and window start index |
-| Moving-block bootstrap seed | `197` | 2,000 replicates, block length `= H`, chronologically ordered paired test windows |
-| Upstream SensorFault-Bench (Task 2) | `eval_data_seed=42`, val `43` | Fixed upstream commit `f8f99f57d98e0f4780003a3c5512370e185b2aa6`; 10,000 shared test anchors |
+| Uniform 5-seed training | `17, 43, 89, 101, 137` | All 60 `H=96` dataset–model cells (`300` runs), `MeaTS` (10 runs), `SEER` (10 runs) |
+| 3-seed subsets | `17, 43, 89` | Long-horizon `H in {192,336,720}`, `SensorFault-Bench`, Phase 2, solver controls, Kalman/`First-Valid`/`L=192` |
+| Validation & test fault base seed | `131` | Fixed Markov burst + spike evaluation draws (split `1` val, split `2` test) |
+| Dependence-aware resampling | `197` | Moving-Block Bootstrap (`B_blk in {96, 192, 288}`, `2,000` replicates) & Circular Block Permutation (`1,000` perms) |
+| Upstream SensorFault-Bench | `eval_data_seed=42`, val `43` | Pinned commit `f8f99f57d98e0f4780003a3c5512370e185b2aa6` |
 
 ---
 
-## 4. Experiment Entry Points
+## 4. Complete 764-Run Training Ledger & Audit Modules
 
-### Task 1 · Mechanism & Controlled Ablations (`51` trials)
-- **Damped carrier vs. causal LOCF (`24` trials)**: 4 datasets (ETTh1, ETTm1, Weather, Air-Quality) × 2 backbones × 3 seeds (`results/stage45-carrier/`).
-- **Zero initial missing precision `eta0 = 0` (`12` trials)**: ETTh1 & Electricity × 2 backbones × 3 seeds (`results/stage45-eta-etth1/`, `results/stage45-eta-electricity/`).
-- **CREST RALW verification (`15` trials)**: 5 datasets × 3 seeds (`results/stage45-crest-*/`).
-- Aggregation script: `scripts/reporting/ablation_summary.py` (following individual runs via `scripts/train_forecast.py`).
+1. **Main `H=96` & Long-Horizon Formal Suite (`480` runs)** — `scripts/train_forecast.py`:
+   - `300` uniform 5-seed `H=96` trials (`5` datasets × `12` models × `5` seeds; `epochs=60` / `80` on Electricity, `patience=8`).
+   - `180` symmetric 10-model long-horizon controls (`ETTh1` & `Weather` × `H in {192,336,720}` × `3` seeds).
+2. **External SensorFault-Bench (`54` runs)** — `scripts/eval_sensorfault.py`:
+   - `9` models × `{clean, robust}` × `3` seeds on mask-free ETTh1.
+3. **Phase 2 Structural & Anchor Controls (`99` runs)** — `scripts/train_nn_phase2.py`, `scripts/reporting/phase2_analysis.py`:
+   - Anchor $2{\times}2$ factorial (`No-Anchor`, `Phase-Only`, `EMA-Only`, `Full`; `36` new runs), matched iTransformer long-horizon completion (`51` non-redundant new runs completing Table 5 alongside `4` formal controls), and single-head unanchored `TTR-orig (q=1)` (`12` runs).
+4. **End-to-End Solver Co-Adaptation Controls (`12` runs)** — `scripts/train_forecast.py`, `scripts/eval_e2e_solver.py`:
+   - `itrans_learnable_scalar` and `itrans_diag_dual` on `ETTh1` & `Weather` (`H=96`, 3 seeds).
+5. **Round 3 Prior, Boundary Init, Lookback Scaling & MeaTS (`109` additional runs + `4` Electricity `H=96` runs counted in the 300 total)** — `scripts/train_nn_round3_controls.py`, `scripts/reporting/round3_analysis.py`:
+   - 5-way prior variants (`Learnable-beta`, `Kalman-Static`, `Kalman-Dyn`), `First-Valid-Init` retrain controls (`12` runs), `L=192` long-lookback scaling (`30` runs), and 5-seed `MeaTS` (`10` runs, `lr=1e-4` with masked RevIN).
+   - Supporting Stage 4.5 mechanistic ablations (`51` runs: carrier `24` + `eta0=0` `12` + `CREST-RALW` `15`) verify component design choices.
+6. **Round 6 SEER Benchmark (`10` runs)** — `scripts/run_seer_baseline.py`:
+   - `SEER` (ICML 2026) under identical ETTh1 & Weather 5-seed (`{17,43,89,101,137}`, `lr=1e-4`) online burst+spike training with calendar `x_mark` time features.
+   - `ChannelTokenFormer` was evaluated via source-level inspection and blocked from forced adaptation due to three documented structural/protocol incompatibilities (per-period projection heads for heterogeneous sampling periods, batch-index-0 scalar `missing_flag[0, ...].item()` indexing, and inference-only unmasked RevIN).
 
-### Task 2 · External SensorFault-Bench (`54` trials)
-- 9 models (`patch_linear`, `patch_hard`, `patch_full`, `itrans_linear`, `itrans_full`, `dlinear`, `crest_ralw`, `crib`, `timeflies`) × 2 training regimes (`clean`, `robust`) × 3 seeds (`17, 43, 89`) on upstream ETTh1 with an all-observed test mask.
+### Zero-Training Diagnostic & Statistical Audits
 
-```bash
-python scripts/eval_sensorfault.py \
-  --upstream <path-to-sensorfault-bench-repo> \
-  --eta0 0.5 --models patch_full --seeds 17 43 89 \
-  --output results/stage45-sensorfault-local
-```
-
-### Task 3 · Full-Window Main (`H=96`) and Multi-Horizon (`H in {192, 336, 720}`) Suite (`422` trials)
-- **`H=96` (`296` trials)**: 4 smaller datasets × 12 models × 5 seeds (`240`) + Electricity 10 models × 5 seeds + 2 models × 3 seeds (`56`).
-- **Long horizons (`126` trials)**: ETTh1 & Weather × `H in {192, 336, 720}` × 7 models × 3 seeds (`17, 43, 89`).
-- **Unified budgets**: `epochs=T_max=60`, `eval_batch=64`, `chunk_size=256` on the four smaller datasets; `epochs=T_max=80`, `eval_batch=32`, `chunk_size=256` on Electricity; uniform `patience=8` with best validation-MSE checkpoint selection and `eta0=0.5`, `consistency_weight=0.0` for RW-TTR variants.
-
-```bash
-python scripts/train_forecast.py \
-  --datasets ETTh1 --horizons 96 --models patch_full \
-  --eta0 0.5 --epochs 60 --patience 8 --eval-batch 64 --chunk-size 256 \
-  --output results/stage45-formal/local
-```
-
-### Zero-Training Mechanism Diagnostics (`--diag 1 2 3 4`)
-Evaluate converged formal checkpoints (`results/stage45-formal/*/model.pt`) without retraining to generate empirical key-kernel decay (`key_kernel_*.csv`), spectral-concentration tertile bridges (`spectral_bucket_*.csv`), locked-weight solver-swap controls (`solver_swap_*.csv`), exact Parseval 1D FFT residual decompositions (`fft_residual_*.csv`), and the 30-checkpoint Dual-Reference vs. Single-Reference Recovery Spike / True Level Shift probe (`gate_shift_vs_spike.csv`) under `results/stage5-diagnostics/`:
-
-```bash
-python scripts/run_diagnostics.py --diag 1 2 3 4 --output results/stage5-diagnostics
-```
-
-### End-to-End Solver Co-Adaptation Controls (`12` trials)
-Retrain matched iTransformer controls replacing the full Gram inverse with per-head `itrans_learnable_scalar` (initialized at `0.15`) or `itrans_diag_dual` across `{ETTh1, Weather}` × `H=96` × seeds `{17, 43, 89}` under identical formal budgets (`epochs=T_max=60`, `patience=8`, `eta0=0.5`, `eval_batch=64`, `chunk_size=256`). Results reside cleanly in `results/stage5-e2e-solver/` without altering `results/stage45-formal/`:
-
-```bash
-python scripts/train_forecast.py --datasets ETTh1 Weather --horizons 96 --models itrans_learnable_scalar itrans_diag_dual --seeds 17 43 89 --eta0 0.5 --epochs 60 --patience 8 --eval-batch 64 --chunk-size 256 --output results/stage5-e2e-solver/cloud/results/main
-python scripts/eval_e2e_solver.py --device cuda
-```
+- **Base Mechanism Suite**: `python scripts/run_diagnostics.py --diag 1 2 3 4`
+- **Phase 1 Audit** (Dark-patch contraction across 17.0M dark patches, Proposition 1 per-patch/window spectral gap & key-kernel monotonic lag decay, 6-regime gate boundary probe, SensorFault 10,000-anchor MBB CIs):
+  `python scripts/run_nn_phase1_diagnostics.py`
+- **Round 3 Audit** (Air-Quality native missingness heavy-tail statistics & native subset evaluation, 5-axis 114-cell OOD grid, Weyl-stratified `Tier-1/2/3` evaluation, `Zero/First-Valid/Warm-Start` Layer-1 initialization diagnostics, Batched Cholesky vs. `solve(A, I)` vs. sequential `solve` numerical precision & `L in {96,192,336}` scaling):
+  `python scripts/run_nn_round3_diagnostics.py --tasks 1,2,3,4`
+- **Round 4 Single-Session Latency & Proximal Prop 1 Audit** (unified RTX 4060 CUDA Graph warmup $\ge 100$ / timed $\ge 250$ synced iterations across all models/variants/lookbacks + Layer-2 representation-level `Spearman(lam_max(G), ||u_1 - u*||_F / ||u*||_F)` across all 30 converged `H=96` `Full` checkpoints):
+  `python scripts/benchmark_unified_latency.py --tasks A,B`
+- **Round 5 `G_full = G_obs + G_miss` & Block-Permutation Audit** (exact trace and leading-eigenvector Rayleigh quotient shares across valid/dark/window levels, `Block-16 vs. Dispersed-1` trace-normalized $\widehat{\Gamma}$ diagnostics, dependence-aware block-$H$ MBB & Circular Block Permutation + Holm-Bonferroni):
+  `python scripts/run_nn_round5_audit.py --tasks C,D`
+- **Round 6 Remark 1 & MBB Sensitivity Audit** (Eq. (16)/(17) eigenvector principal-angle Rayleigh bounds, canonical `[obs(8), miss(8)]` trace-normalized $\widehat{\Gamma}$ dominance & PSD sandwiching, and MBB block-length invariance across $B_{\mathrm{blk}} \in \{96, 192, 288\}$):
+  `python scripts/run_nn_round6_audit.py --tasks A,B`
 
 ---
 
-## 5. Coverage Verification (`422 + 54 + 51 = 527` Trials)
-
-Run the following verification command from the repository root to assert exact trial counts across Task 1, Task 2, and Task 3 (verifying `anchors.npz` recomputation, `windows.npz` alignment, cosine schedule adherence, and best-validation checkpoints):
+## 5. Regenerating Paper Tables, Macros, and Figures
 
 ```bash
-python -c "
-import json
-from pathlib import Path
-cov = json.loads(Path('paper/tables/coverage.json').read_text(encoding='utf-8'))
-t1 = (
-    len(list(Path('results/stage45-carrier').glob('*/result.json')))
-    + len(list(Path('results/stage45-eta-etth1').glob('*/result.json')))
-    + len(list(Path('results/stage45-eta-electricity').glob('*/result.json')))
-    + sum(len(list(p.glob('*/result.json'))) for p in Path('results').glob('stage45-crest-*') if p.name != 'stage45-crest-weather-diagnostic')
-)
-assert cov['sensorfault'] == {'verified': 54, 'expected': 54}, cov
-assert cov['forecast']['verified'] == 422 and cov['forecast']['expected'] == 422, cov
-assert cov['forecast']['h96'] == {'verified': 296, 'expected': 296}, cov
-assert cov['forecast']['long'] == {'verified': 126, 'expected': 126}, cov
-assert t1 == 51, f'Expected 51 Task 1 trials, got {t1}'
-print(f'ALL VERIFIED: Task3={cov[\"forecast\"][\"verified\"]}/422, Task2={cov[\"sensorfault\"][\"verified\"]}/54, Task1={t1}/51 (Total={422+54+t1})')
-"
-```
-
----
-
-## 6. Hardware, Memory, and Runtime Summary
-
-- **Local workstation**: NVIDIA GeForce RTX 4060 Laptop GPU (8 GiB VRAM) + host CPU. Executed all `51` Task 1 trials, `6` CPU DLinear + `2` GPU priority Task 2 trials, `28` Task 3 trials (local ETTh1/Weather/long-horizon shards), and the synchronized GPU latency benchmark (`results/stage4-latency/latency_benchmark.csv`).
-- **Cloud compute**: Independent single-GPU Tesla T4 processes (16 GiB VRAM each, strictly `CUDA_VISIBLE_DEVICES=0` and `1` without DDP). Executed `46` Task 2 trials and `394` Task 3 formal trials (plus calibration runs).
-- **Measured Task 3 compute footprint**: Across all formal result archives (`422` formal trials + calibration records), cumulative GPU training time is **44.95 GPU-hours** and full-window evaluation time is **4.62 GPU-hours**.
-- **Electricity calibration peaks (Tesla T4, `eval_batch=32`, `chunk_size=256`)**: `iTrans Full` peaked at `2.60 / 3.05 GiB` (allocated / reserved) in training and `2.59 / 3.26 GiB` in evaluation; `CRIB` peaked at `0.57 / 0.83 GiB` in training and `0.78 / 1.28 GiB` in evaluation.
-- **Inference latency (RTX 4060, synchronized warmed-up batches)**: Batched exact FP32 `torch.linalg.solve` plus inference-mode CUDA Graph Layer-1 scan reduces P95 batch latency from `27.54 ms -> 8.40 ms` (`3.28x`) on ETTh1 PatchTST (`B=32`, `0.26 ms/sample` amortized) and from `26.41 ms -> 9.00 ms` (`2.93x`) on Weather iTransformer (`B=32`). For true single-sample deployment (`B=1`, `results/stage4-latency-b1/latency_benchmark.csv`, generated via `python scripts/benchmark_latency.py --batch 1 --datasets ETTh1 Weather Air-Quality Electricity --output results/stage4-latency-b1`), warmed-up `Patch Full` / `iTrans Full (CUDA Graph)` P95 latency stays within `8.00-8.99 ms` across all four channel scales (`C=7..321`).
-
----
-
-## 7. One-Command Paper Rebuild
-
-Regenerate every CSV table, LaTeX table fragment (main-text tables, full `SF-Clean`, cross-seed paired t-tests with Holm-Bonferroni `p_adj` & Cohen's `d_z`, MBB 95% CIs, two-panel solver-swap + E2E co-adaptation table, gate probe, accuracy-latency Pareto separating amortized vs. `B=1` P95, FFT bands, and Appendix tables), automated LaTeX numerical macros (`paper/tables/mechanism_numbers.tex`, 195 macros), coverage ledger (`paper/tables/coverage.json`), and all five vector PDF figures (`paper/figures/*.pdf`):
-
-```bash
+python scripts/reporting/build_base_tables.py
 python scripts/reporting/build_tables.py
+python scripts/reporting/build_figures.py
 ```
 
-Then compile the manuscript cleanly with two `pdflatex` passes:
-
-```bash
-cd paper
-pdflatex -interaction=nonstopmode -halt-on-error rwttr.tex
-pdflatex -interaction=nonstopmode -halt-on-error rwttr.tex
-```
+These commands regenerate all CSV summaries, `paper/tables/*.tex`, automated numerical macros (`mechanism_numbers.tex` & `nn_revision_numbers.tex`), and `Figure_1.pdf` through `Figure_6.pdf`.
 
 ---
 
-## 8. Credential and Privacy Hygiene
+## 6. Hygiene & Integrity Guarantees
 
-No authentication credentials, remote credential files, or user-specific local absolute paths are stored in the codebase, results summaries, or manuscript sources. Remote runners authenticate strictly via environment credentials supplied outside the repository.
+No API credentials, local workstation paths, or hidden configuration artifacts are included anywhere in this repository. Remote compute credentials remain strictly external to the codebase.
