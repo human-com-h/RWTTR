@@ -170,6 +170,18 @@ class TestRound7Audits(unittest.TestCase):
             self.assertGreater(len(tr_rows), 0)
             for r in tr_rows:
                 self.assertLess(float(r["max_rel_trace_err"]), 1e-5)
+        holm_path = out_dir / "meats_seer_holm12.csv"
+        if holm_path.is_file():
+            import csv
+
+            hrows = list(csv.DictReader(holm_path.open(encoding="utf-8")))
+            self.assertEqual(len(hrows), 96)
+            for r in hrows:
+                self.assertEqual(int(r["holm_family_size"]), 12)
+                self.assertGreaterEqual(float(r["holm_p_adj"]) + 1e-12, float(r["paired_t_p"]))
+            w_meats = [r for r in hrows if r["dataset"] == "Weather" and r["control"] == "meats"]
+            self.assertEqual(len(w_meats), 24)
+            self.assertTrue(all(r["holm_sig_005"] == "True" for r in w_meats))
 
 
 if __name__ == "__main__":

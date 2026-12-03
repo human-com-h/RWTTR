@@ -1138,7 +1138,7 @@ def build_meats_l192_main():
     lines = [
         r'\begin{tabular}{llcccccc}',
         r'\toprule',
-        r'\multicolumn{8}{l}{\textbf{Panel A: 5-Seed Same-Budget Comparison vs.\ MeaTS \& SEER (\texttt{lr=1e-4}, $H{=}96$)}} \\',
+        r'\multicolumn{8}{l}{\textbf{Panel A: 5-Seed Matched Maximum-Epoch Comparison vs.\ MeaTS \& SEER (\texttt{lr=1e-4}, $H{=}96$)}} \\',
         r'\midrule',
         r'Dataset & Model & SF-Clean MSE & PB MSE (MAE) & Rec MSE & SF-Rec MSE & Params & $B{=}32 / B{=}1$ P95 (ms) \\',
         r'\midrule',
@@ -1430,6 +1430,8 @@ def build_meats_appendix():
     pair = {(r['dataset'], r['model'], r['control'], r['metric']): r for r in read_csv(R3S2_DIR / 'meats_paired.csv')}
     pair.update({(r['dataset'], r['model'], r['control'], r['metric']): r
                  for r in read_csv(R6_DIR / 'seer_paired.csv') if int(r['block_len']) == 96})
+    holm_map = {(r['dataset'], r['model'], r['control'], r['metric']): r['holm_p_adj']
+                for r in read_csv(R7_DIR / 'meats_seer_holm12.csv')}
     _, _, lat, _ = _load_unified_latency()
     lat.update({(r['dataset'], int(r['batch']), r['model']): r
                 for r in read_csv(R6_DIR / 'seer_rtx4060_latency.csv') if r['model'] == 'seer'})
@@ -1463,25 +1465,26 @@ def build_meats_appendix():
         ci = fmt_ci_compact(r['ci95_low'], r['ci95_high'])
         if r['ci95_gt0'] == 'True':
             ci = rf'\textbf{{{ci}}}'
-        return f"{fmt_signed_pct(r['relative_improvement_pct'])} {ci} ({r['wins']}/5, {_fmt_p(r['paired_t_p'])})"
+        p_adj = holm_map[(r['dataset'], r['model'], r['control'], r['metric'])]
+        return f"{fmt_signed_pct(r['relative_improvement_pct'])} {ci} ({r['wins']}/5, {_fmt_p(r['paired_t_p'])} / {_fmt_p(p_adj)})"
 
     b_blocks = [
-        (r'\textbf{Panel B1: Paired MBB 95\% CIs on All 6 Reported Metrics ($\mathrm{Metric}_{\mathrm{Ctrl}} - \mathrm{Metric}_{\mathrm{Full}}$, Block Length $96$, Seed $197$)}',
-         [('Pure-Blackout/mse', r'PB MSE ($\Delta\%$, CI, $p$)'),
-          ('Pure-Blackout/mae', r'PB MAE ($\Delta\%$, CI, $p$)'),
-          ('Recovery-Spike/mse', r'Rec MSE ($\Delta\%$, CI, $p$)')]),
+        (r'\textbf{Panel B1: Paired MBB 95\% CIs on All 6 Reported Metrics ($\mathrm{Metric}_{\mathrm{Ctrl}} - \mathrm{Metric}_{\mathrm{Full}}$, Block Length $96$, Seed $197$; $p / p_{\mathrm{adj}}$ via Holm $m{=}12$ per Contrast)}',
+         [('Pure-Blackout/mse', r'PB MSE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('Pure-Blackout/mae', r'PB MAE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('Recovery-Spike/mse', r'Rec MSE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)')]),
         (None,
-         [('Worst-Burst MAE (PB)', r'WB MAE (PB) ($\Delta\%$, CI, $p$)'),
-          ('SF-Clean/mse', r'SF-Clean MSE ($\Delta\%$, CI, $p$)'),
-          ('SF-RecSpike/mse', r'SF-RecSpike MSE ($\Delta\%$, CI, $p$)')]),
-        (r'\textbf{Panel B2: Remaining 6 Non-Redundant Evaluated Metrics (Weather 12/12 CIs $>0$ vs.\ both MeaTS and SEER)}',
-         [('Recovery-Spike/mae', r'Rec MAE ($\Delta\%$, CI, $p$)'),
-          ('Random-Spike/mse', r'RS MSE ($\Delta\%$, CI, $p$)'),
-          ('Random-Spike/mae', r'RS MAE ($\Delta\%$, CI, $p$)')]),
+         [('Worst-Burst MAE (PB)', r'WB MAE (PB) ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('SF-Clean/mse', r'SF-Clean MSE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('SF-RecSpike/mse', r'SF-RecSpike MSE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)')]),
+        (r'\textbf{Panel B2: Remaining 6 Non-Redundant Evaluated Metrics (Weather 12/12 CIs $>0$ vs.\ both; MeaTS 24/24 \& SEER iTrans 12/12 Holm-Sig.)}',
+         [('Recovery-Spike/mae', r'Rec MAE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('Random-Spike/mse', r'RS MSE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('Random-Spike/mae', r'RS MAE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)')]),
         (None,
-         [('Worst-Burst MAE (Rec)', r'WB MAE (Rec) ($\Delta\%$, CI, $p$)'),
-          ('SF-Clean/mae', r'SF-Clean MAE ($\Delta\%$, CI, $p$)'),
-          ('SF-RecSpike/mae', r'SF-RecSpike MAE ($\Delta\%$, CI, $p$)')]),
+         [('Worst-Burst MAE (Rec)', r'WB MAE (Rec) ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('SF-Clean/mae', r'SF-Clean MAE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)'),
+          ('SF-RecSpike/mae', r'SF-RecSpike MAE ($\Delta\%$, CI, $p/p_{\mathrm{adj}}$)')]),
     ]
     b_rows = [
         ('patch_full', 'meats', r'\textbf{Patch Full} vs.\ MeaTS'),
