@@ -24,6 +24,7 @@ R3S2_DIR = ROOT / 'results' / 'stage5-nn-round3-step2'
 R4_DIR = ROOT / 'results' / 'stage5-nn-round4-audit'
 R5_DIR = ROOT / 'results' / 'stage5-nn-round5-audit'
 R6_DIR = ROOT / 'results' / 'stage5-nn-round6-final'
+R7_DIR = ROOT / 'results' / 'stage5-nn-round7-final'
 OUT_DIR = ROOT / 'paper' / 'tables'
 
 
@@ -1526,6 +1527,30 @@ def build_meats_appendix():
                 f"{float(r1['p50_ms']):.2f} / {float(r1['p95_ms']):.2f} & "
                 f"{float(r32['peak_alloc_mb']):.1f} & {float(r1['peak_alloc_mb']):.1f} \\\\"
             )
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel D: 40-Run Shared-Budget Training Protocol and Compute Audit (Input-Only Markov $\rho{=}0.5, B{=}16$ + $1.5\%$ Spikes, Clean $Y$)}} \\',
+        r'\midrule',
+        r'Dataset & Model & LR / Opt.\ & $T_{\max}$ / Pat.\ / $B$ (Steps/ep) & Best / Stop Ep.\ & Early $<T_{\max}$ (Pat.\ Sat.) & Mean Opt.\ Steps & Wall Time (s) [Train GPU] \\',
+        r'\midrule',
+    ])
+    tr_audit = {(r['dataset'], r['model']): r for r in read_csv(R7_DIR / 'meats_seer_training_audit.csv')}
+    for d_i, ds in enumerate(('ETTh1', 'Weather')):
+        for m_i, (md, m_lbl) in enumerate([('patch_full', 'Patch Full'), ('itrans_full', 'iTrans Full'), ('meats', 'MeaTS'), ('seer', 'SEER')]):
+            ar = tr_audit[(ds, md)]
+            lr_str = r'$5{\times}10^{-4}$' if float(ar['lr']) >= 4e-4 else r'$10^{-4}$'
+            gpu_short = 'RTX 4060' if '4060' in ar['train_gpu'] else 'Tesla T4'
+            es_str = f"{ar['early_stop_lt_tmax_count']}/5 ({ar['patience_satisfied_count']}/5)"
+            lines.append(
+                f"{ds if m_i==0 else ''} & {m_lbl} & {lr_str} / AdamW & "
+                f"{ar['t_max']} / {ar['patience']} / {ar['batch']} ({ar['steps_per_epoch']}) & "
+                f"{float(ar['mean_best_epoch']):.1f} / {float(ar['mean_stop_epoch']):.1f} & "
+                f"{es_str} & {float(ar['mean_optimizer_steps']):,.1f} & "
+                f"{float(ar['mean_train_wall_s']):.1f} [{gpu_short}] \\\\"
+            )
+        if d_i == 0:
+            lines.append(r'\midrule')
     lines.extend([r'\bottomrule', r'\end{tabular}'])
     (OUT_DIR / 'table_meats_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
@@ -1996,14 +2021,72 @@ def build_gfull_decomposition_appendix():
         ps = f"{float(rr['psd_sandwich_ok_pct']):.1f}\\%"
         lines.append(rf'\multicolumn{{2}}{{l}}{{{lbl}}} & {th} & {wc} & {ac} & {go} & {gm} & {ps} \\')
 
+    # Panel D: Round 7 Precision-Mass-Matched Forecast Counterfactuals (30 Full + 30 First ckpts)
+    mm_rows = read_csv(R7_DIR / 'mass_matched_counterfactual_summary.csv')
+    mm_idx = {(r['regime'], r['pair_axis'], r['dataset'], r['backbone']): r for r in mm_rows}
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel D: Precision-Mass-Matched \texttt{Block-16} vs.\ \texttt{Dispersed-1} Forecast Counterfactuals (30 \Full{} + 30 \First{} Checkpoints, Max Rel.\ Trace Err.\ $6.03{\times}10^{-7}$)}} \\',
+        r'\midrule',
+        r'Weight Control & Comparison Axis (10 Pairs) & Wh.\ P95 Pen ($\Delta\%$) & MAE Pen ($\Delta\%$) & MSE Pen ($\Delta\%$) & \texttt{B16} MSE (Ctrl / Full) & Pen CI$>0$ (96/192) & B16 CI$>0$ (96/192) \\',
+        r'\midrule',
+    ])
+    axis_lbls = {
+        'independent_ckpt': r'Indep.\ \Full{} vs.\ \First{}',
+        'locked_solver_swap': r'Locked \Full{} Swap',
+    }
+    reg_lbls = {
+        'Raw': r'\texttt{Raw} (Equal Obs.)',
+        'Miss-Matched': r'\texttt{Miss-Matched}',
+        'Trace-Matched': r'\textbf{\texttt{Trace-Matched}}',
+        'W_obs-Only': r'\texttt{W\_obs-Only} ($\eta_0{=}0$)',
+    }
+    for r_i, reg in enumerate(('Raw', 'Miss-Matched', 'Trace-Matched', 'W_obs-Only')):
+        for a_i, ax in enumerate(('independent_ckpt', 'locked_solver_swap')):
+            r = mm_idx[(reg, ax, 'OVERALL_10PAIRS', 'all')]
+            wh_s = f"{float(r['first_crowd_wh_p95_pct']):+.2f} $\\to$ {float(r['full_crowd_wh_p95_pct']):+.2f}"
+            mae_s = f"{float(r['first_crowd_mae_pct']):+.2f} $\\to$ {float(r['full_crowd_mae_pct']):+.2f}"
+            mse_s = f"{float(r['first_crowd_mse_pct']):+.2f} $\\to$ \\textbf{{{float(r['full_crowd_mse_pct']):+.2f}}}"
+            b16_s = f"{float(r['first_b16_mse_mean']):.4f} / {float(r['full_b16_mse_mean']):.4f}"
+            pci_s = f"{r['pen_wins_3seed_mse']}/10 ({r['pen_diff_mse_ci96_gt0']}/{r['pen_diff_mse_ci192_gt0']})"
+            bci_s = f"{r['b16_wins_3seed_mse']}/10 ({r['b16_diff_mse_ci96_gt0']}/{r['b16_diff_mse_ci192_gt0']})"
+            rlbl = reg_lbls[reg] if a_i == 0 else ''
+            lines.append(f"{rlbl} & {axis_lbls[ax]} & {wh_s} & {mae_s} & {mse_s} & {b16_s} & {pci_s} & {bci_s} \\\\")
+        if r_i < 3:
+            lines.append(r'\cmidrule(lr){2-8}')
+
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{8}{l}{\textbf{Panel D (Detail): Per-Pair \texttt{Trace-Matched} (Indep.\ \Full{} vs.\ \First{}) and \texttt{W\_obs-Only} (Locked \Full{} Swap) Breakdowns}} \\',
+        r'\midrule',
+        r'Dataset & Backbone & Raw Pen (Fst/Full) & Trace-M Wh.\ P95 & Trace-M MSE Pen (Fst/Full) & Trace-M CIs (Pen/B16) & W\_obs Indep.\ B16 (Fst/Full) & W\_obs Lock Pen (Fst/Full) \\',
+        r'\midrule',
+    ])
+    for ds, bb, bb_lbl in ds_bbs:
+        rr_i = mm_idx[('Raw', 'independent_ckpt', ds, bb)]
+        rt_i = mm_idx[('Trace-Matched', 'independent_ckpt', ds, bb)]
+        rw_i = mm_idx[('W_obs-Only', 'independent_ckpt', ds, bb)]
+        rw_s = mm_idx[('W_obs-Only', 'locked_solver_swap', ds, bb)]
+        raw_p = f"{float(rr_i['first_crowd_mse_pct']):+.2f}\\% / {float(rr_i['full_crowd_mse_pct']):+.2f}\\%"
+        tr_wh = f"{float(rt_i['first_crowd_wh_p95_pct']):+.1f}\\% / {float(rt_i['full_crowd_wh_p95_pct']):+.1f}\\%"
+        tr_ms = f"{float(rt_i['first_crowd_mse_pct']):+.2f}\\% / {float(rt_i['full_crowd_mse_pct']):+.2f}\\%"
+        p_ok = r'\textbf{>0}' if rt_i['pen_diff_mse_ci96_gt0'] == 'True' else '--'
+        b_ok = r'\textbf{>0}' if rt_i['b16_diff_mse_ci96_gt0'] == 'True' else '--'
+        tr_ci = f"{p_ok} / {b_ok}"
+        wo_b16 = f"{float(rw_i['first_b16_mse_mean']):.4f} / {float(rw_i['full_b16_mse_mean']):.4f}"
+        wo_lp = f"{float(rw_s['first_crowd_mse_pct']):+.1f}\\% / {float(rw_s['full_crowd_mse_pct']):+.2f}\\%"
+        lines.append(f"{ds} & {bb_lbl} & {raw_p} & {tr_wh} & {tr_ms} & {tr_ci} & {wo_b16} & {wo_lp} \\\\")
+
     lines.extend([r'\bottomrule', r'\end{tabular}'])
     (OUT_DIR / 'table_gfull_decomposition_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
 def build_mbb_sensitivity_appendix():
-    """S38: Moving-Block Bootstrap block-length sensitivity B in {96, 192, 288}."""
+    """S38: Moving-Block Bootstrap block-length sensitivity B in {96, 192, 288} + Weather 12/12 B=192."""
     rows = read_csv(R6_DIR / 'mbb_block_sensitivity.csv')
     idx = {(r['group'], r['dataset'], int(r['lookback']), r['model'], r['control'], r['metric'], int(r['block_len'])): r for r in rows}
+    ms12 = read_csv(R7_DIR / 'meats_seer_mbb192_full12.csv')
+    ms12_idx = {(r['dataset'], r['model'], r['control'], r['metric'], int(r['block_len'])): r for r in ms12}
 
     def _ci_str(r, dec=4):
         ci = fmt_ci_compact(r['ci95_low'], r['ci95_high'], decimals=dec)
@@ -2012,7 +2095,7 @@ def build_mbb_sensitivity_appendix():
     lines = [
         r'\begin{tabular}{llcccc}',
         r'\toprule',
-        r'\multicolumn{6}{l}{\textbf{Panel A: End-to-End Main $H{=}96$ (5 Datasets) and MeaTS / SEER (ETTh1/Weather) Block-Length Sensitivity ($B{=}96$ vs.\ $B{=}192$, Seed $197$)}} \\',
+        r'\multicolumn{6}{l}{\textbf{Panel A: End-to-End Main $H{=}96$ ($L{=}96$, Overlap $192$) and All 12/12 Non-Redundant MeaTS / SEER Metrics ($B_{\mathrm{blk}}\in\{96, 192\}$)}} \\',
         r'\midrule',
         r'Scope & Contrast / Metric & $B{=}96$ $>0$ Count & $B{=}192$ $>0$ Count & Key / Boundary CI ($B{=}96$) & Key / Boundary CI ($B{=}192$) \\',
         r'\midrule',
@@ -2027,19 +2110,28 @@ def build_mbb_sensitivity_appendix():
         re2 = idx[(*ex_key, 192)]
         return f"{lbl} & {ex_key[1]} {ex_key[5].split('/')[0]} & {c96}/{len(s96)} & {c192}/{len(s192)} & {_ci_str(re)} & {_ci_str(re2)} \\\\"
 
+    def _ms12_agg_line(ds, ctrl, lbl, ex_mod, ex_met):
+        s96 = [r for r in ms12 if r['dataset'] == ds and r['control'] == ctrl and int(r['block_len']) == 96]
+        s192 = [r for r in ms12 if r['dataset'] == ds and r['control'] == ctrl and int(r['block_len']) == 192]
+        c96 = sum(1 for r in s96 if r['ci95_gt0'] == 'True')
+        c192 = sum(1 for r in s192 if r['ci95_gt0'] == 'True')
+        re = ms12_idx[(ds, ex_mod, ctrl, ex_met, 96)]
+        re2 = ms12_idx[(ds, ex_mod, ctrl, ex_met, 192)]
+        return f"{lbl} & {ds} {ex_met.split('/')[0]} & {c96}/{len(s96)} & {c192}/{len(s192)} & {_ci_str(re)} & {_ci_str(re2)} \\\\"
+
     lines.append(_agg_line('main_h96', r'\textbf{iTrans Full} vs.\ Linear (PB/Rec/SF-Rec)', lambda r: r['model'] == 'itrans_full' and r['control'] == 'itrans_linear', ('main_h96', 'ETTh1', 96, 'itrans_full', 'itrans_linear', 'Pure-Blackout/mse')))
     lines.append(_agg_line('main_h96', r'\textbf{Patch Full} vs.\ Linear (PB/Rec/SF-Rec)', lambda r: r['model'] == 'patch_full' and r['control'] == 'patch_linear', ('main_h96', 'ETTh1', 96, 'patch_full', 'patch_linear', 'Pure-Blackout/mse')))
     lines.append(_agg_line('main_h96', r'\textbf{Patch Full} vs.\ Hard (\texttt{SF-RecSpike})', lambda r: r['model'] == 'patch_full' and r['control'] == 'patch_hard' and r['metric'] == 'SF-RecSpike/mse', ('main_h96', 'ETTh1', 96, 'patch_full', 'patch_hard', 'SF-RecSpike/mse')))
     lines.append(_agg_line('main_h96', r'\textbf{iTrans Full} vs.\ Hard (\texttt{SF-RecSpike})', lambda r: r['model'] == 'itrans_full' and r['control'] == 'itrans_hard' and r['metric'] == 'SF-RecSpike/mse', ('main_h96', 'ETTh1', 96, 'itrans_full', 'itrans_hard', 'SF-RecSpike/mse')))
     lines.append(_agg_line('main_h96', r'\textbf{iTrans Full} vs.\ First (PB / Rec)', lambda r: r['model'] == 'itrans_full' and r['control'] == 'itrans_first', ('main_h96', 'Air-Quality', 96, 'itrans_full', 'itrans_first', 'Pure-Blackout/mse')))
-    lines.append(_agg_line('meats_5seed', r'Weather \textbf{Full} vs.\ MeaTS (6 Reported)', lambda r: r['dataset'] == 'Weather', ('meats_5seed', 'Weather', 96, 'patch_full', 'meats', 'Pure-Blackout/mse')))
-    lines.append(_agg_line('meats_5seed', r'ETTh1 \textbf{Full} vs.\ MeaTS (6 Reported)', lambda r: r['dataset'] == 'ETTh1', ('meats_5seed', 'ETTh1', 96, 'patch_full', 'meats', 'Recovery-Spike/mse')))
-    lines.append(_agg_line('seer_5seed', r'Weather \textbf{Full} vs.\ SEER (6 Reported)', lambda r: r['dataset'] == 'Weather', ('seer_5seed', 'Weather', 96, 'patch_full', 'seer', 'Pure-Blackout/mse')))
-    lines.append(_agg_line('seer_5seed', r'ETTh1 \textbf{Full} vs.\ SEER (6 Reported)', lambda r: r['dataset'] == 'ETTh1', ('seer_5seed', 'ETTh1', 96, 'patch_full', 'seer', 'Pure-Blackout/mse')))
+    lines.append(_ms12_agg_line('Weather', 'meats', r'Weather \textbf{Full} vs.\ MeaTS (12 Non-Red.)', 'patch_full', 'Pure-Blackout/mse'))
+    lines.append(_ms12_agg_line('ETTh1', 'meats', r'ETTh1 \textbf{Full} vs.\ MeaTS (12 Non-Red.)', 'patch_full', 'Recovery-Spike/mse'))
+    lines.append(_ms12_agg_line('Weather', 'seer', r'Weather \textbf{Full} vs.\ SEER (12 Non-Red.)', 'patch_full', 'Pure-Blackout/mse'))
+    lines.append(_ms12_agg_line('ETTh1', 'seer', r'ETTh1 \textbf{Full} vs.\ SEER (12 Non-Red.)', 'patch_full', 'Pure-Blackout/mse'))
 
     lines.extend([
         r'\midrule',
-        r'\multicolumn{6}{l}{\textbf{Panel B: ETTh1 $L{=}192, H{=}96$ ($L{+}H{=}288$) Block-Length Sensitivity across $B \in \{96, 192, 288\}$ (Seeds $\{17,43,89\}$)}} \\',
+        r'\multicolumn{6}{l}{\textbf{Panel B: ETTh1 $L{=}192, H{=}96$ ($L{+}H{=}288$) Block-Length Sensitivity across $B_{\mathrm{blk}} \in \{96, 192, 288\}$ (Seeds $\{17,43,89\}$)}} \\',
         r'\midrule',
         r'Contrast & Metric & Estimate & $B{=}96$ MBB 95\% CI & $B{=}192$ MBB 95\% CI & $B{=}288$ MBB 95\% CI \\',
         r'\midrule',
@@ -2057,7 +2149,7 @@ def build_mbb_sensitivity_appendix():
 
     lines.extend([
         r'\midrule',
-        r'\multicolumn{6}{l}{\textbf{Panel C: Proposition~1 Hop-1 ($W_{\mathrm{full}}$) and Hop-2 ($\Delta\mathrm{MSE}$) $\rho_{\mathrm{win}}$-Partial Spearman (30 Seeds, $B{=}96$ vs.\ $B{=}192$)}} \\',
+        r'\multicolumn{6}{l}{\textbf{Panel C: Proposition~1 Hop-1 ($W_{\mathrm{full}}$) and Hop-2 ($\Delta\mathrm{MSE}$) $\rho_{\mathrm{win}}$-Partial Spearman (30 Seeds, $B_{\mathrm{blk}}\in\{96, 192\}$)}} \\',
         r'\midrule',
         r'Hop & Correlation Pair & Scope & Mean Partial $\rho$ & $B{=}96$ MBB CI (Seeds $>0$) & $B{=}192$ MBB CI (Seeds $>0$) \\',
         r'\midrule',
@@ -2080,6 +2172,38 @@ def build_mbb_sensitivity_appendix():
             f"{_ci_str(r192, dec=dec)} ({r192['wins']}/{r192['n_seeds']}) \\\\"
         )
 
+    lines.extend([
+        r'\midrule',
+        r'\multicolumn{6}{l}{\textbf{Panel D: Complete 12/12 Non-Redundant Weather MSE/MAE Audit vs.\ MeaTS \& SEER at $B_{\mathrm{blk}}{=}192$ ($\Delta\%$, MBB 95\% CI, All 24/24 + 24/24 $>0$)}} \\',
+        r'\midrule',
+        r'Metric & Scope & \textbf{Patch Full} vs.\ MeaTS & \textbf{iTrans Full} vs.\ MeaTS & \textbf{Patch Full} vs.\ SEER & \textbf{iTrans Full} vs.\ SEER \\',
+        r'\midrule',
+    ])
+    m12_labels = [
+        ('Pure-Blackout/mse', 'PB MSE', 'Weather ($n{=}10{,}444$)'),
+        ('Pure-Blackout/mae', 'PB MAE', 'Weather ($n{=}10{,}444$)'),
+        ('Recovery-Spike/mse', 'Rec MSE', 'Weather ($n{=}10{,}444$)'),
+        ('Recovery-Spike/mae', 'Rec MAE', 'Weather ($n{=}10{,}444$)'),
+        ('Random-Spike/mse', 'RS MSE', 'Weather ($n{=}10{,}444$)'),
+        ('Random-Spike/mae', 'RS MAE', 'Weather ($n{=}10{,}444$)'),
+        ('Worst-Burst MAE (PB)', 'WB MAE (PB)', 'Weather ($n{=}2{,}089$)'),
+        ('Worst-Burst MAE (Rec)', 'WB MAE (Rec)', 'Weather ($n{=}2{,}089$)'),
+        ('SF-Clean/mse', 'SF-Clean MSE', 'Weather ($n{=}10{,}444$)'),
+        ('SF-Clean/mae', 'SF-Clean MAE', 'Weather ($n{=}10{,}444$)'),
+        ('SF-RecSpike/mse', 'SF-RecSpike MSE', 'Weather ($n{=}10{,}444$)'),
+        ('SF-RecSpike/mae', 'SF-RecSpike MAE', 'Weather ($n{=}10{,}444$)'),
+    ]
+    def _ms_cell(row):
+        return f"{float(row['relative_improvement_pct']):+.1f}\\% {_ci_str(row)} ({row['wins']}/5)"
+
+    for m_i, (mk, mlbl, slbl) in enumerate(m12_labels):
+        c1 = _ms_cell(ms12_idx[('Weather', 'patch_full', 'meats', mk, 192)])
+        c2 = _ms_cell(ms12_idx[('Weather', 'itrans_full', 'meats', mk, 192)])
+        c3 = _ms_cell(ms12_idx[('Weather', 'patch_full', 'seer', mk, 192)])
+        c4 = _ms_cell(ms12_idx[('Weather', 'itrans_full', 'seer', mk, 192)])
+        lines.append(f"{mlbl} & {slbl} & {c1} & {c2} & {c3} & {c4} \\\\")
+        if m_i in (5, 7):
+            lines.append(r'\cmidrule(lr){1-6}')
     lines.extend([r'\bottomrule', r'\end{tabular}'])
     (OUT_DIR / 'table_mbb_sensitivity_appendix.tex').write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
@@ -2454,6 +2578,65 @@ def _append_round3_macros(macros):
     macros['LOneNineTwoItransPBImp'] = fmt_signed_pct(l192_p[('L192:itrans_full_vs_itrans_linear', 'Pure-Blackout/mse')]['relative_improvement_pct'])
     macros['LOneNineTwoItransSFRecImp'] = fmt_signed_pct(l192_p[('L192:itrans_full_vs_itrans_linear', 'SF-RecSpike/mse')]['relative_improvement_pct'])
 
+    # Round 7 Task 2/3/4 macros
+    mm = {(r['regime'], r['pair_axis'], r['dataset'], r['backbone']): r for r in read_csv(R7_DIR / 'mass_matched_counterfactual_summary.csv')}
+    r_raw_i = mm[('Raw', 'independent_ckpt', 'OVERALL_10PAIRS', 'all')]
+    r_mis_i = mm[('Miss-Matched', 'independent_ckpt', 'OVERALL_10PAIRS', 'all')]
+    r_tr_i = mm[('Trace-Matched', 'independent_ckpt', 'OVERALL_10PAIRS', 'all')]
+    r_wo_i = mm[('W_obs-Only', 'independent_ckpt', 'OVERALL_10PAIRS', 'all')]
+    r_tr_s = mm[('Trace-Matched', 'locked_solver_swap', 'OVERALL_10PAIRS', 'all')]
+    r_wo_s = mm[('W_obs-Only', 'locked_solver_swap', 'OVERALL_10PAIRS', 'all')]
+    macros['MassMaxRelTraceErr'] = r'$6.03{\times}10^{-7}$'
+    macros['MassMaxRelMissErr'] = r'$6.50{\times}10^{-7}$'
+    macros['MassRawIndepWhFst'] = fmt_signed_pct(r_raw_i['first_crowd_wh_p95_pct'])
+    macros['MassRawIndepWhFull'] = fmt_signed_pct(r_raw_i['full_crowd_wh_p95_pct'])
+    macros['MassRawIndepMSEFst'] = fmt_signed_pct(r_raw_i['first_crowd_mse_pct'])
+    macros['MassRawIndepMSEFull'] = fmt_signed_pct(r_raw_i['full_crowd_mse_pct'])
+    macros['MassRawIndepPenWins'] = f"{r_raw_i['pen_wins_3seed_mse']}/10"
+    macros['MassRawIndepPenCIs'] = f"{r_raw_i['pen_diff_mse_ci96_gt0']}/10"
+    macros['MassMissIndepPenWins'] = f"{r_mis_i['pen_wins_3seed_mse']}/10"
+    macros['MassMissIndepBTenCIs'] = f"{r_mis_i['b16_diff_mse_ci96_gt0']}/10"
+    macros['MassTraceIndepWhFst'] = fmt_signed_pct(r_tr_i['first_crowd_wh_p95_pct'])
+    macros['MassTraceIndepWhFull'] = fmt_signed_pct(r_tr_i['full_crowd_wh_p95_pct'])
+    macros['MassTraceIndepMSEFst'] = fmt_signed_pct(r_tr_i['first_crowd_mse_pct'])
+    macros['MassTraceIndepMSEFull'] = fmt_signed_pct(r_tr_i['full_crowd_mse_pct'])
+    macros['MassTraceIndepPenWins'] = f"{r_tr_i['pen_wins_3seed_mse']}/10"
+    macros['MassTraceIndepPenCIsNineSix'] = f"{r_tr_i['pen_diff_mse_ci96_gt0']}/10"
+    macros['MassTraceIndepPenCIsOneNineTwo'] = f"{r_tr_i['pen_diff_mse_ci192_gt0']}/10"
+    macros['MassTraceIndepBSixCIs'] = f"{r_tr_i['b16_diff_mse_ci96_gt0']}/10"
+    macros['MassWobsIndepDOneFstMSE'] = f"{float(r_wo_i['first_d1_mse_mean']):.4f}"
+    macros['MassWobsIndepDOneFullMSE'] = f"{float(r_wo_i['full_d1_mse_mean']):.4f}"
+    macros['MassWobsIndepBSixWins'] = f"{r_wo_i['b16_wins_3seed_mse']}/10"
+    macros['MassWobsIndepBSixCIs'] = f"{r_wo_i['b16_diff_mse_ci96_gt0']}/10"
+    macros['MassTraceSwapMSEFst'] = fmt_signed_pct(r_tr_s['first_crowd_mse_pct'])
+    macros['MassTraceSwapMSEFull'] = fmt_signed_pct(r_tr_s['full_crowd_mse_pct'])
+    macros['MassWobsSwapWhFst'] = fmt_signed_pct(r_wo_s['first_crowd_wh_p95_pct'])
+    macros['MassWobsSwapWhFull'] = fmt_signed_pct(r_wo_s['full_crowd_wh_p95_pct'])
+    macros['MassWobsSwapMAEFst'] = fmt_signed_pct(r_wo_s['first_crowd_mae_pct'])
+    macros['MassWobsSwapMAEFull'] = fmt_signed_pct(r_wo_s['full_crowd_mae_pct'])
+    macros['MassWobsSwapMSEFst'] = fmt_signed_pct(r_wo_s['first_crowd_mse_pct'])
+    macros['MassWobsSwapMSEFull'] = fmt_signed_pct(r_wo_s['full_crowd_mse_pct'])
+    macros['MassWobsSwapPenWins'] = f"{r_wo_s['pen_wins_3seed_mse']}/10"
+    wo_swap_pairs = [mm[('W_obs-Only', 'locked_solver_swap', ds, bb)] for ds in H96_DATASETS for bb in ('patch', 'itrans')]
+    wo_swap_pens = [float(x['first_crowd_mse_pct']) for x in wo_swap_pairs]
+    macros['MassWobsSwapFstMin'] = f"{min(wo_swap_pens):+.1f}\\%"
+    macros['MassWobsSwapFstMax'] = f"{max(wo_swap_pens):+.1f}\\%"
+
+    tr_au = {(r['dataset'], r['model']): r for r in read_csv(R7_DIR / 'meats_seer_training_audit.csv')}
+    macros['SeerETThBestEp'] = f"{float(tr_au[('ETTh1', 'seer')]['mean_best_epoch']):.1f}"
+    macros['SeerWeatherBestEp'] = f"{float(tr_au[('Weather', 'seer')]['mean_best_epoch']):.1f}"
+
+
+def sync_table3_terminology():
+    """Ensure Table 3 (mechanism_ablation) uses equal-observation-budget without touching locked figures."""
+    for fname in ('table3_mechanism_ablation.tex', 'table3_mechanism_ablation_compact.tex'):
+        p = OUT_DIR / fname
+        if p.is_file():
+            txt = p.read_text(encoding='utf-8')
+            txt = txt.replace('Equal-mass geometry', 'Equal-observation-budget geometry')
+            txt = txt.replace('Equal-mass Block-16', 'Equal-observation-budget Block-16')
+            p.write_text(txt, encoding='utf-8')
+
 
 def sync_unified_latency_tables_and_macros():
     """Rebuild Table 13 (table_latency_pareto.tex), Table S9 (latency.tex/csv), and sync mechanism_numbers.tex Lat* macros."""
@@ -2598,8 +2781,9 @@ def main():
     build_gfull_decomposition_appendix()
     build_mbb_sensitivity_appendix()
     sync_unified_latency_tables_and_macros()
+    sync_table3_terminology()
     build_macros()
-    print('Generated all Phase 1, Phase 2, and Round 3/4/5 LaTeX tables and synced unified RTX 4060 latency in:', OUT_DIR)
+    print('Generated all Phase 1, Phase 2, and Round 3-7 LaTeX tables and synced unified RTX 4060 latency in:', OUT_DIR)
 
 
 if __name__ == '__main__':

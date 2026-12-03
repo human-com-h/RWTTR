@@ -11,7 +11,7 @@ Run all commands from the repository root (`RWTTR/`).
 - **Python & Core Libraries**: Python 3.10+, PyTorch 2.2.2+ (CUDA 12.1 tested), NumPy >= 1.26.0, SciPy >= 1.11.0, pandas >= 2.1.0, matplotlib >= 3.8.0. See `requirements.txt`.
 - **LaTeX Toolchain**: `pdflatex` + `bibtex` (MiKTeX or TeX Live) with Elsevier `cas-dc.cls`.
 - **FP32 Ridge Solvers**: All dual Gram linear systems (`G + c I`, `torch.linalg.solve` / batched `torch.linalg.cholesky` + `torch.cholesky_solve`) execute strictly inside `torch.autocast(..., enabled=False)` in `float32` (never `torch.linalg.inv`).
-- **Offline Unit Verification (44 Tests)**:
+- **Offline Unit Verification (48 Tests)**:
 
 ```bash
 python -m unittest discover -s tests -v
@@ -79,6 +79,8 @@ No calendar dates or wall-clock timestamps are used as seeds or trial identifier
   `python scripts/run_nn_round5_audit.py --tasks C,D`
 - **Round 6 Remark 1 & MBB Sensitivity Audit** (Eq. (16)/(17) eigenvector principal-angle Rayleigh bounds, canonical `[obs(8), miss(8)]` trace-normalized $\widehat{\Gamma}$ dominance & PSD sandwiching, and MBB block-length invariance across $B_{\mathrm{blk}} \in \{96, 192, 288\}$):
   `python scripts/run_nn_round6_audit.py --tasks A,B`
+- **Round 7 Final Pre-Submission Closure Audit** (Precision-Mass-Matched `Block-16` vs. `Dispersed-1` forecast counterfactuals across `Raw`/`Miss-Matched`/`Trace-Matched`/`W_obs-Only` for both independent `Full vs. First` and locked-weight `Full` Exact-Dual vs. First-Order swap across 30+30 formal checkpoints; complete 40-run MeaTS/SEER/Patch/iTrans training & early-stopping audit; and full 12-metric MBB sensitivity at $B_{\mathrm{blk}} \in \{96, 192\}$):
+  `python scripts/run_nn_round7_audit.py --tasks T2 T3 T4`
 
 ---
 

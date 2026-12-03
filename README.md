@@ -21,9 +21,9 @@ Requires Python 3.10+ and PyTorch 2.2.2+:
 pip install -r requirements.txt
 ```
 
-### Step 2: Run the 44-Test Offline Verification Suite
+### Step 2: Run the 48-Test Offline Verification Suite
 
-All 44 unit tests run completely offline using synthetic tensors and the bundled fixtures (`data/ETTh1.csv` and `data/beijing_air_quality.zip`):
+All 48 unit tests run completely offline using synthetic tensors and the bundled fixtures (`data/ETTh1.csv` and `data/beijing_air_quality.zip`):
 
 ```bash
 python -m unittest discover -s tests -v
@@ -80,6 +80,7 @@ RWTTR/
 │   ├── train_nn_round3_controls.py       # Kalman-Static/Dyn, Learnable-beta, First-Valid, L=192 & 5-seed MeaTS controls
 │   ├── run_nn_round5_audit.py            # Complete G_full = G_obs + G_miss Rayleigh decomposition & block-H MBB / permutation tests
 │   ├── run_nn_round6_audit.py            # Remark 1 principal-angle Rayleigh bound, canonical G_bar dominance & MBB B={96,192,288}
+│   ├── run_nn_round7_audit.py            # Precision-mass-matched counterfactuals (Raw/Miss/Trace/W_obs), 40-run audit & 12-metric MBB B=192
 │   ├── run_seer_baseline.py              # 5-seed SEER (ICML 2026) benchmark & RTX 4060 latency comparison
 │   └── reporting/
 │       ├── validate_runs.py              # Run integrity & fixed cosine schedule validator
@@ -98,7 +99,8 @@ RWTTR/
     ├── test_pipeline.py                  # Chronological splits, chunking parity & budget validator checks
     ├── test_e2e_solver.py                # Learnable-scalar / diagonal-dual parity & gradient checks
     ├── test_nn_extensions.py             # Kalman-Static/Dyn, Learnable-beta, TTR-orig, First-Valid/Warm-Start, Cholesky, MeaTS, L=192/336
-    └── test_round6_audits.py             # SEER, G_full Rayleigh/trace/PSD identities, Remark 1 bounds & MBB B={96,192,288}
+    ├── test_round6_audits.py             # SEER, G_full Rayleigh/trace/PSD identities, Remark 1 bounds & MBB B={96,192,288}
+    └── test_round7_audits.py             # Remark 1 2x2 eigenvector-flip counterexample, 1,000 random pairs & precision-matched weights
 ```
 
 ---
@@ -114,7 +116,7 @@ All random seeds are fixed non-date integers: training `{17, 43, 89, 101, 137}` 
 | Phase 2 Controls (`99` trials) & E2E Solver (`12` trials) | 2×2 Anchor decomposition, matched iTrans `H>96`, `TTR-orig (q=1)`, and `learnable_scalar` / `diag_dual` | `python scripts/train_nn_phase2.py` & `python scripts/eval_e2e_solver.py --device cuda` |
 | Round 3 Prior/Init/Scaling (`109` + 4 B1 runs) | 5-way Kalman/Learnable-$\beta$ priors, `First-Valid`, `L=192`, 5-seed `MeaTS` | `python scripts/train_nn_round3_controls.py` & `python scripts/reporting/round3_analysis.py` |
 | Round 6 SEER 5-Seed Benchmark (`10` runs) | `SEER` (ICML 2026) under identical ETTh1/Weather 5-seed budget + RTX 4060 latency (`ChannelTokenFormer` excluded via 3 verified source-level barriers) | `python scripts/run_seer_baseline.py --datasets ETTh1 Weather --summarize --latency` |
-| Zero-Training Mechanistic & Statistical Audits | Base diagnostics (`--diag 1 2 3 4`), Dark-patch contraction, 6-regime gate, 114-cell OOD, Air-Quality heavy tails, `G_full=G_obs+G_miss` Rayleigh decomposition, Remark 1 Principal-Angle Rayleigh & $\widehat{\Gamma}$ dominance, MBB $B_{\mathrm{blk}}\in\{96,192,288\}$ & Circular Block Permutation, Unified RTX 4060 CUDA Graph latency | `python scripts/run_diagnostics.py --diag 1 2 3 4`, `scripts/run_nn_phase1_diagnostics.py`, `scripts/run_nn_round3_diagnostics.py`, `scripts/benchmark_unified_latency.py`, `scripts/run_nn_round5_audit.py`, `scripts/run_nn_round6_audit.py` |
+| Zero-Training Mechanistic & Statistical Audits | Base diagnostics (`--diag 1 2 3 4`), Dark-patch contraction, 6-regime gate, 114-cell OOD, Air-Quality heavy tails, `G_full=G_obs+G_miss` Rayleigh decomposition, Remark 1 Principal-Angle Rayleigh & $\widehat{\Gamma}$ dominance, Precision-Mass-Matched counterfactuals, 40-run MeaTS/SEER audit, MBB $B_{\mathrm{blk}}\in\{96,192,288\}$ & Circular Block Permutation, Unified RTX 4060 CUDA Graph latency | `python scripts/run_diagnostics.py --diag 1 2 3 4`, `scripts/run_nn_phase1_diagnostics.py`, `scripts/run_nn_round3_diagnostics.py`, `scripts/benchmark_unified_latency.py`, `scripts/run_nn_round5_audit.py`, `scripts/run_nn_round6_audit.py`, `scripts/run_nn_round7_audit.py` |
 | Paper Tables, Macros & Vector Figures | Regenerate all base/revision CSVs, LaTeX tables (`Tables 1–14`, `S1–S38`), numerical macros & `Figure_1.pdf..Figure_6.pdf` | `python scripts/reporting/build_base_tables.py && python scripts/reporting/build_tables.py && python scripts/reporting/build_figures.py` |
 
 See `docs/REPRODUCIBILITY.md` for complete dataset split details, 764-run trial accounting, protocol definitions, and hardware latency calibration.
